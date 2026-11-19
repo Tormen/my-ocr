@@ -467,7 +467,8 @@ a file called '--part-1' ;))
                  taken from the file's own bytes -- so two copies that differ
                  can never report the same string.
 stamp-version    Record the current commit into this file (run before deploying).
---run-tests      Run the built-in regression tests and exit. Starts no OCR.
+--run-tests [FILTER]  Run the built-in regression tests -- only those whose
+                 name holds FILTER, when given -- and exit. Starts no OCR.
 --test-mail      Send ONE test alert the way a STUCK alert goes (my-notify:
                  a notification plus a mail) and exit. Fails, with
                  my-notify's exit status, when it cannot be sent.
@@ -5877,8 +5878,22 @@ rt_stranded_not_failed() {
 # A test defined but left out of the run list never runs -- silently.
 rt_run_list_is_complete() {
   _g_def=$(grep -c '^rt_[a-z0-9_]*() *{' "$0")
-  if [ "$_g_def" = "$_rt_n" ]; then t_ok "every test function is in the run list"
-  else t_bad "every test function is in the run list ($_g_def defined, $_rt_n listed)"; fi
+  if [ "$_g_def" = "$_rt_all" ]; then t_ok "every test function is in the run list"
+  else t_bad "every test function is in the run list ($_g_def defined, $_rt_all listed)"; fi
+}
+
+# --run-tests FILTER runs only the tests whose name holds FILTER, and its plan
+# counts only those -- a filter that ran everything would list every test.
+rt_run_tests_filter() {
+  _rf_o="$("$0" --run-tests err_codes_unique 2>&1)"; _rf_rc=$?
+  case "$_rf_rc|$_rf_o" in
+    "0|1..1"*"ok 1 - err_codes_unique"*)
+      case "$_rf_o" in
+        *" - shebang"*) t_bad "--run-tests FILTER runs only the tests it names" "a left-out test ran: $_rf_o" ;;
+        *) t_ok "--run-tests FILTER runs only the tests it names, and the plan counts only those" ;;
+      esac ;;
+    *) t_bad "--run-tests FILTER runs only the tests it names" "rc $_rf_rc: $(printf '%s\n' "$_rf_o" | head -n 3)" ;;
+  esac
 }
 
 do_run_tests() {
@@ -5939,19 +5954,22 @@ do_run_tests() {
     _rt nudge && rt_nudge
     _rt staging_sweep && rt_staging_sweep
     _rt stranded_verdict && rt_stranded_verdict
+    _rt run_tests_filter && rt_run_tests_filter
     _rt run_list_is_complete && rt_run_list_is_complete
   }
-  _rt_n=0
-  _rt() { _rt_n=$((_rt_n + 1)); return 1; }
+  _rt_n=0; _rt_all=0   # the tests the filter picks; all the list holds
+  _rt() { _rt_all=$((_rt_all + 1)); case "$1" in *"$RT_FILTER"*) _rt_n=$((_rt_n + 1)) ;; esac; return 1; }
   _rt_tests
   echo "1..$_rt_n"
   echo "# $US --run-tests   ($(head -n 1 "$0"))"
   _rt_k=0; _rt_prev=""; _rt_bad=0
-  _rt() {   # closes the test before it, opens the next
+  _rt() {   # closes the test before it, opens the next -- unless the filter leaves it out
     if [ -n "$_rt_prev" ]; then
       _rt_k=$((_rt_k + 1))
       if [ "$T_FAIL" = "$_rt_bad" ]; then echo "ok $_rt_k - $_rt_prev"; else echo "not ok $_rt_k - $_rt_prev"; fi
     fi
+    _rt_prev=""
+    case "$1" in *"$RT_FILTER"*) ;; *) return 1 ;; esac
     _rt_prev=$1; _rt_bad=$T_FAIL
   }
   _rt_tests
@@ -6003,7 +6021,13 @@ fi
 
 WHAT=;
 CLI_LOG=""
+RT_FILTER=""; _rt_next=""
 for arg in "$@"; do
+  # --run-tests [FILTER]: the word right after it, unless an option, is the filter
+  if [ -n "$_rt_next" ]; then
+    _rt_next=""
+    case "$arg" in -*) ;; *) RT_FILTER=$arg; continue ;; esac
+  fi
   #echo "$$|DBG: PRELIMINARY-PARM-LOOP: arg='$arg'"
   case "$arg" in
     -D|--debug)  VRB=1; DBG=1;;
@@ -6011,7 +6035,7 @@ for arg in "$@"; do
     -F|--force)  FORCE_OCR=1;;
     --move-failed-to) ;; # value consumed in the main loop
     -h|--help)  usage;;
-    --run-tests) RUN_TESTS=1;;
+    --run-tests) RUN_TESTS=1; _rt_next=1;;
     --test-mail) DO_TEST_MAIL=1;;
     # 'status' as a bare word too: 'setup' is one, my-scan spells it that way,
     # and without it a bare 'status' is taken for a FILENAME TO OCR.
