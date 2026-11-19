@@ -50,26 +50,23 @@ err() { ERR_CODE="$1"; [ -z "$2" ] && local msg="Please fix." || local msg="$2";
 # ([ -e ] alone answers "no" for the last two).
 SITE_CONF="/LINKS/default/site.conf"
 # sh: 0 not there, 1 there ([ -r ] it: unreadable is the error), 2 cannot tell
+# Judged by the system's own answer, never by mode bits: macOS can refuse a
+# look the bits allow (TCC). On 2, _sa_m says why, for the error message.
 site_absent() {
-	_sa_p=$1
-	[ -e "$_sa_p" ] && return 1
-	[ -L "$_sa_p" ] && return 2
-	while :; do
-		_sa_d=$(dirname -- "$_sa_p")
-		[ "$_sa_d" = "$_sa_p" ] && return 0
-		if [ -e "$_sa_d" ] || [ -L "$_sa_d" ]; then
-			[ -d "$_sa_d" ] && [ -x "$_sa_d" ] && return 0
-			return 2
-		fi
-		_sa_p=$_sa_d
-	done
+	[ -e "$1" ] && return 1
+	_sa_m=$(LC_ALL=C ls -d -- "$1" 2>&1 > /dev/null)
+	case $_sa_m in *": No such file or directory") return 0 ;; esac
+	if [ -n "$_sa_m" ]; then _sa_m="the system says: ${_sa_m##*: }"
+	elif [ -L "$1" ]; then _sa_m="a link to nothing"
+	else _sa_m="listed, but it cannot be looked at"; fi
+	return 2
 }
 read_site() {
   DATA_BASE_DIR="/var/db"; LOG_BASE_DIR="/var/log"; CONFIG_SEARCH_DIR=""
   _rs_a=0; site_absent "$SITE_CONF" || _rs_a=$?
   case $_rs_a in
     0) return 0 ;;
-    2) err 181 "cannot tell whether '$SITE_CONF' is there -- a link to nothing, or a folder on the way $WHOAMI cannot search; its group must include $WHOAMI" ;;
+    2) err 181 "cannot tell whether '$SITE_CONF' is there -- $_sa_m; its group must include $WHOAMI" ;;
   esac
   [ -r "$SITE_CONF" ] || err 179 "cannot read '$SITE_CONF' -- the site's directories for every tool; its group must include $WHOAMI"
   # shellcheck disable=SC1090  # the path is only known at run time
@@ -4318,6 +4315,20 @@ rt_site_conf_cannot_tell() {
   if [ "$_su_o" = "/var/db|/var/log|" ]; then t_ok "site: plainly not there = the neutral bases"
   else t_bad "site: plainly not there = the neutral bases" "$_su_o"; fi
 }
+# --- a look the system refuses although the mode bits allow it (macOS
+#     TCC): an error naming the system's answer, never the neutral bases;
+#     ls stands in for the kernel's answer
+# shellcheck disable=SC2030,SC2031  # read_site runs in a subshell of its own, on purpose
+rt_site_conf_refused() {
+  _su_d="$T_TMP/site-refused"; mkdir "$_su_d" "$_su_d/refused" "$_su_d/fakebin"
+  # shellcheck disable=SC2016  # $3 belongs to the fake ls, expanded when it runs
+  printf '#!/bin/dash\necho "ls: $3: Operation not permitted" >&2\nexit 1\n' >"$_su_d/fakebin/ls"; chmod 755 "$_su_d/fakebin/ls"
+  _su_o=$( (SITE_CONF="$_su_d/refused/site.conf"; PATH="$_su_d/fakebin:/usr/bin:/bin" read_site; echo "fell back to $DATA_BASE_DIR") 2>&1)
+  case "$_su_o" in
+    *"ERROR 181"*"cannot tell whether '$_su_d/refused/site.conf' is there -- the system says: Operation not permitted"*) t_ok "site: refused by the system is an error naming its answer, never the fallback";;
+    *) t_bad "site: refused by the system is an error naming its answer, never the fallback" "$_su_o";;
+  esac
+}
 
 rt_config_file() {
   _tc_d="$T_TMP/config"; mkdir -p "$_tc_d"
@@ -5921,6 +5932,7 @@ do_run_tests() {
     _rt config_file && rt_config_file
     _rt site_conf && rt_site_conf
     _rt site_conf_cannot_tell && rt_site_conf_cannot_tell
+    _rt site_conf_refused && rt_site_conf_refused
     _rt split_pref && rt_split_pref
     _rt trash_by_mv && rt_trash_by_mv
     _rt open_cmd && rt_open_cmd
