@@ -1,6 +1,6 @@
 #!/bin/dash
 
-# 181 == highest used errCode
+# 184 == highest used errCode
 
 US="${0##*/}";   # get filename without path
 
@@ -466,7 +466,8 @@ a file called '--part-1' ;))
 --version        Print version, the commit this file came from, and a build id
                  taken from the file's own bytes -- so two copies that differ
                  can never report the same string.
-stamp-version    Record the current commit into this file (run before deploying).
+stamp-version    Record the current commit into this file (run before deploying) --
+                 in my-ocr's own checkout only, never in a repository that mirrors it.
 --run-tests [FILTER]  Run the built-in regression tests -- only those whose
                  name holds FILTER, when given -- and exit. Starts no OCR.
 --test-mail      Send ONE test alert the way a STUCK alert goes (my-notify:
@@ -2785,15 +2786,24 @@ Version: $(do_version)"
 }
 
 # Record the commit this file came from, INTO the file, then amend that commit.
-# Four guards, each for a failure that has actually happened somewhere:
+# The guards, each for a failure that has actually happened somewhere:
+#   - only in my-ocr's own checkout, never in a repository that mirrors it
 #   - other dirty files would be swallowed by the --amend
 #   - an already-pushed commit must not be rewritten
+#   - HEAD must be this file's commit -- and still be, with nothing staged,
+#     right before the amend: the suite runs in between, in a shared repo
 #   - it must be idempotent
 #   - it edits the very file it is running from, so: temp file + mv, mode kept
 do_stamp_version() {
   _dir="$(cd "$(dirname "$0")" && pwd)" || err 141 "Cannot resolve own directory."
   git -C "$_dir" rev-parse --git-dir >/dev/null 2>&1 \
     || err 142 "Not inside a git checkout -- nothing to stamp."
+  # my-ocr has its own repository. A copy inside ANOTHER one -- the /usr/local/src
+  # mirror, on a machine without my-ocr's checkout -- must not stamp: the amend
+  # would rewrite that repository's commit and record its shas (2026-11-19).
+  _top="$(git -C "$_dir" rev-parse --show-toplevel 2>/dev/null)"
+  [ "$(cd "$_top" 2>/dev/null && pwd -P)" = "$(cd "$_dir" && pwd -P)" ] \
+    || err 183 "$_dir is inside the repository $_top, not my-ocr's own -- stamp in my-ocr's own checkout."
 
   _other="$(git -C "$_dir" status --porcelain -- . | grep -v " $US\$" | grep -v "/$US\$")"
   if [ -n "$_other" ]; then
@@ -2813,6 +2823,7 @@ do_stamp_version() {
     || err 156 "HEAD does not touch this file -- it is not this file's commit (commit it first; in a shared repo the amend would rewrite someone else's)."
 
   _sha="$(git -C "$_dir" rev-parse --short HEAD)" || err 145 "git rev-parse HEAD failed."
+  _head="$(git -C "$_dir" rev-parse HEAD)"
   if [ "$SCRIPT_COMMIT" = "$_sha" ]; then
     echo " >>> Already stamped with commit $_sha -- nothing to do."
     return 0
@@ -2835,6 +2846,16 @@ do_stamp_version() {
     || { rm -f "$_tmp"; err 148 "SCRIPT_COMMIT line not found -- refusing to install."; }
   grep -q "^SCRIPT_PARENT=\"$_par\"" "$_tmp" \
     || { rm -f "$_tmp"; err 178 "SCRIPT_PARENT line not found -- refusing to install."; }
+
+  # The suite above runs for a while, and the repo may be shared: a commit made
+  # meanwhile would be the one amended (2026-11-19), a file staged meanwhile
+  # folded in. So right before the amend, HEAD must still be the commit the
+  # guards passed, and nothing be staged.
+  [ "$(git -C "$_dir" rev-parse HEAD)" = "$_head" ] || { rm -f "$_tmp"
+    err 182 "HEAD moved while the tests ran (now $(git -C "$_dir" rev-parse --short HEAD), was $_sha) -- refusing to amend what may be someone else's commit; run stamp-version again."; }
+  _staged="$(git -C "$_dir" diff --cached --name-only | tr '\n' ' ')"
+  [ -z "$_staged" ] || { rm -f "$_tmp"
+    err 184 "staged while the tests ran: $_staged-- the amend would fold it in; commit or unstage it first."; }
 
   _mode="$(/usr/bin/stat -f '%Lp' "$0")" || _mode=750
   if ! { chmod "$_mode" "$_tmp" && mv -f "$_tmp" "$0"; }; then
@@ -4793,6 +4814,76 @@ rt_version_clone() {
   fi
 }
 
+# The stamp runs the whole suite between its guards and its amend, and the repo
+# may be shared: someone else who commits meanwhile must not have ITS commit
+# amended (it happened, 2026-11-19). A copy whose suite step is a stand-in that
+# commits a stranger's file: the stamp must refuse, and leave that commit as it is.
+rt_stamp_head_moved() {
+  _sm="$T_TMP/stamp-moved"; rm -rf "$_sm"; mkdir -p -- "$_sm/repo"
+  printf '%s\n' "cd '$_sm/repo' && echo s >stranger.txt && git add stranger.txt && git commit -qm stranger" >"$_sm/stranger.sh"
+  # shellcheck disable=SC2016  # the source text's literal $0, matched as it is
+  sed -e 's|"\$0" --run-tests >/dev/null 2>&1|sh "'"$_sm"'/stranger.sh" >/dev/null 2>\&1|' "$0" >"$_sm/repo/$US"
+  chmod 755 "$_sm/repo/$US"
+  grep -q "stranger.sh" "$_sm/repo/$US" \
+    || { t_bad "stamp-version refuses when HEAD moves while its tests run" "set-up: the suite step was not replaced"; return; }
+  (
+    cd "$_sm/repo" && git init -q && git config user.email t@example.invalid \
+      && git config user.name t && git add -- "$US" && git commit -qm mine
+  ) >/dev/null 2>&1 || { t_bad "stamp-version refuses when HEAD moves while its tests run" "set-up: no test repo"; return; }
+  _sm_o="$("$_sm/repo/$US" stamp-version 2>&1)"; _sm_rc=$?
+  _sm_s="$(git -C "$_sm/repo" log -n 1 --format=%s)"
+  _sm_d="$(git -C "$_sm/repo" status --porcelain)"
+  case "$_sm_rc|$_sm_s|$_sm_d|$_sm_o" in
+    [1-9]*"|stranger||"*"ERROR 182"*) t_ok "stamp-version refuses when HEAD moves while its tests run -- the stranger's commit stays as it was";;
+    *) t_bad "stamp-version refuses when HEAD moves while its tests run -- the stranger's commit stays as it was" "rc $_sm_rc, HEAD '$_sm_s', dirty '$_sm_d': $_sm_o";;
+  esac
+}
+
+# A file staged while the stamp's suite runs would be folded into the amend.
+# A copy whose suite step stages a stranger's file: the stamp must refuse, and
+# the commit must stay without it.
+rt_stamp_staged_meanwhile() {
+  _ss="$T_TMP/stamp-staged"; rm -rf "$_ss"; mkdir -p -- "$_ss/repo"
+  printf '%s\n' "cd '$_ss/repo' && echo s >stranger.txt && git add stranger.txt" >"$_ss/stranger.sh"
+  # shellcheck disable=SC2016  # the source text's literal $0, matched as it is
+  sed -e 's|"\$0" --run-tests >/dev/null 2>&1|sh "'"$_ss"'/stranger.sh" >/dev/null 2>\&1|' "$0" >"$_ss/repo/$US"
+  chmod 755 "$_ss/repo/$US"
+  grep -q "stranger.sh" "$_ss/repo/$US" \
+    || { t_bad "stamp-version refuses what was staged while its tests ran" "set-up: the suite step was not replaced"; return; }
+  (
+    cd "$_ss/repo" && git init -q && git config user.email t@example.invalid \
+      && git config user.name t && git add -- "$US" && git commit -qm mine
+  ) >/dev/null 2>&1 || { t_bad "stamp-version refuses what was staged while its tests ran" "set-up: no test repo"; return; }
+  _ss_o="$("$_ss/repo/$US" stamp-version 2>&1)"; _ss_rc=$?
+  _ss_c="$(git -C "$_ss/repo" show --name-only --format= HEAD | tr '\n' ' ')"
+  case "$_ss_rc|$_ss_c|$_ss_o" in
+    [1-9]*"|$US |"*"ERROR 184"*) t_ok "stamp-version refuses what was staged while its tests ran -- the commit stays without it";;
+    *) t_bad "stamp-version refuses what was staged while its tests ran -- the commit stays without it" "rc $_ss_rc, HEAD holds '$_ss_c': $_ss_o";;
+  esac
+}
+
+# my-ocr has its own repository: a copy inside ANOTHER one (the /usr/local/src
+# mirror, on a machine without my-ocr's checkout) must not stamp -- the amend
+# would rewrite that repository's commit (it happened, 2026-11-19).
+rt_stamp_in_a_mirror() {
+  _sr="$T_TMP/stamp-mirror"; rm -rf "$_sr"; mkdir -p -- "$_sr/sub"
+  # the suite step is a no-op here: a refusing stamp never reaches it, and a
+  # stamp that does must not run this suite inside its own suite
+  # shellcheck disable=SC2016  # the source text's literal $0, matched as it is
+  sed -e 's|"\$0" --run-tests >/dev/null 2>&1|true|' "$0" >"$_sr/sub/$US"
+  chmod 755 "$_sr/sub/$US"
+  (
+    cd "$_sr" && git init -q && git config user.email t@example.invalid \
+      && git config user.name t && git add -- "sub/$US" && git commit -qm mirror
+  ) >/dev/null 2>&1 || { t_bad "stamp-version refuses inside another repository" "set-up: no test repo"; return; }
+  _sr_h="$(git -C "$_sr" rev-parse HEAD)"
+  _sr_o="$("$_sr/sub/$US" stamp-version 2>&1)"; _sr_rc=$?
+  case "$_sr_rc|$(git -C "$_sr" rev-parse HEAD)|$(git -C "$_sr" status --porcelain)|$_sr_o" in
+    [1-9]*"|$_sr_h||"*"ERROR 183"*) t_ok "stamp-version refuses inside another repository -- its commit stays as it was";;
+    *) t_bad "stamp-version refuses inside another repository -- its commit stays as it was" "rc $_sr_rc: $_sr_o";;
+  esac
+}
+
 # A part that fails writes its error into the flag a LIVE run watches, and the
 # live run aborts on it (err 066). The suite started parts with the real flag:
 # 760 lines of test errors had piled up in it on mac1, and a suite run on the
@@ -5941,6 +6032,9 @@ do_run_tests() {
     _rt preflight_repair && rt_preflight_repair
     _rt errflag_cleanup && rt_errflag_cleanup
     _rt version_clone && rt_version_clone
+    _rt stamp_head_moved && rt_stamp_head_moved
+    _rt stamp_staged_meanwhile && rt_stamp_staged_meanwhile
+    _rt stamp_in_a_mirror && rt_stamp_in_a_mirror
     _rt trap_term && rt_trap_term
     _rt fa_restart && rt_fa_restart
     _rt workflow_export && rt_workflow_export
