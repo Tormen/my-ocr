@@ -330,7 +330,7 @@ OCRAPP_TIMEOUT=1800
 STALL_ALERT_AFTER=300
 STALL_REALERT_EVERY=3600
 # A stalled FineReader is grinding a huge scan (wait) or sitting on a dialog
-# nobody will click (recover). CPU time tells them apart. Measured on mac2:
+# nobody will click (recover). CPU time tells them apart. Measured:
 # stuck on a dialog 0.3 s of cpu per minute, real OCR ~36 s per minute.
 # Below OCRAPP_IDLE_MAX_CPU_PER_MIN (s per minute) for OCRAPP_IDLE_GIVEUP
 # while the queue is stalled too = stuck, and it is recovered.
@@ -1781,7 +1781,7 @@ ocrapp_reap_helpers() {
 # The Folder Actions dispatcher can WEDGE: alive, every attachment intact and
 # enabled, and launching nothing -- which no check of the attachments can see.
 # launchd starts a new one on demand, so ending it IS the restart. TERM first,
-# KILL only if it ignores that (the Automator runners on mac2 ignored TERM).
+# KILL only if it ignores that (Automator's runners have ignored TERM).
 # Leaves what it saw in _fa_ev, so the caller can print the evidence.
 fa_dispatcher_restart() {
   _fa_old="$(pgrep -x "$FA_DISPATCHER_NAME" 2>/dev/null | head -n 1)"
@@ -2174,7 +2174,7 @@ $(ls -la "$S_PATH"|sed -e "s/^/${PFX}     | /")"
              && ! pgrep -f "$US --part-[12]" >/dev/null 2>&1; then
           # Two hand-overs and nothing fired: the dispatcher itself may be
           # WEDGED -- alive, attachments intact and enabled, launching nothing.
-          # That held mac2 for nine hours, and every check said healthy. Restart
+          # That lasted nine hours, and every check said healthy. Restart
           # it ONCE (a running workflow lives in its own runner and is not
           # touched) and hand over again.
           _fa_restarted=1; _tw=0
@@ -3266,11 +3266,11 @@ self_heal() {
 # someone to type 'reset go'. But a dead trigger is not a dead run: its batch
 # may still be inside the OCR app, and its part-2 may still be waiting to file
 # it. Repairing then pulled a staged copy out from under a working OCR and took
-# the queue from a part-2 that still needed it (seen on mac2, in a kill -9 test).
+# the queue from a part-2 that still needed it (seen in a kill -9 test).
 # So: wait while any of that run's work is alive, and repair only once none is.
 # "Its queue is gone" is NOT "it is done": its part-2 empties the queue and
 # THEN removes its staging directory -- the next run's hand-over failed on that
-# directory (err 108, the second kill -9 test on mac2). It runs right after the
+# directory (err 108, the second kill -9 test). It runs right after the
 # mutex is taken, before this run creates ANY shared state, so the two runs
 # never write the same files. Still busy after OCRAPP_TIMEOUT: returns 1, the
 # caller refuses and nothing has been touched.
@@ -3288,7 +3288,7 @@ preflight_dead_queue() {
     # a COPY whose queue entry was written before it was copied, and the queue
     # is empty. What is left in staging is what the dead run's own cleanup would
     # have removed -- a kill -9 just never let it -- and the next hand-over
-    # collides with it (err 108, the third kill -9 test on mac2). Finish that
+    # collides with it (err 108, the third kill -9 test). Finish that
     # cleanup, to the Trash.
     for _pf_d in "$TMP_PRE_INP_PATH" "$S_PATH/$COLLECT_INP_PATH"; do
       [ -d "$_pf_d" ] || continue
@@ -4521,7 +4521,7 @@ t_reset_sandbox() { # $1 = sandbox root
 }
 
 rt_reset_stable() {
-  # LIVE, in a sandbox: the situation reset met on mac2 after a killed run -- a
+  # LIVE, in a sandbox: the situation reset met after a killed run -- a
   # staged copy byte-identical to its filed document, a Finder .DS_Store, and
   # the queue log that maps the one to the other. Three runs, in order:
   #   dry  -- must change NOTHING (it used to rmdir + mkdir to test emptiness)
@@ -4553,7 +4553,7 @@ rt_reset_stable() {
     do_reset >"$_rz/r4" 2>&1
     _i4="$(ls -di "$_rz/pub/my-ocr.pre_,ocr.in_TMP-path" 2>/dev/null)"
     [ "$_i3" = "$_i4" ] && grep -q "WOULD REMOVE the now-empty staging dir" "$_rz/r4" && echo EMPTY-DRY-UNTOUCHED
-    # THE mac2 CASE: the watched folder EMPTY, and COLLECT_INP_PATH empty as it
+    # THE REAL CASE: the watched folder EMPTY, and COLLECT_INP_PATH empty as it
     # really is in reset -- 'reset go' rmdir'ed the watched folder itself here
     rm -rf "$_rz/pub/my-ocr.pre_,ocr.in_TMP-path"
     do_reset go >"$_rz/r5" 2>&1
@@ -4636,7 +4636,7 @@ rt_preflight_repair() {
     *) t_bad "preflight: nothing of the dead run at work -- its queue is repaired" "$_pr_o // $(cat "$_pr/repair.out")";;
   esac
 
-  # THE mac2 CASE: the dead run's batch is still in the OCR app. Then it is not
+  # THE REAL CASE: the dead run's batch is still in the OCR app. Then it is not
   # dead, and NOTHING may be touched -- here the app outlives the wait.
   _pr_world; mkdir -p "$_pr/app"; _pr_n="mopf$$"; ln -s /bin/sleep "$_pr/app/$_pr_n"
   "$_pr/app/$_pr_n" 30 & _pr_app=$!
@@ -4670,7 +4670,7 @@ rt_preflight_repair() {
     *) t_bad "preflight: when the old run finishes its own queue while we wait, nothing is repaired" "$_pr_o // $(cat "$_pr/done.out")";;
   esac
 
-  # THE SECOND mac2 CASE: the queue is already gone, but the dead run's part-2
+  # THE SECOND REAL CASE: the queue is already gone, but the dead run's part-2
   # is not -- it still has to remove its staging directory. Returning then let
   # the next hand-over collide with that directory (err 108). The stand-in
   # part-2 marks when it ends; the pre-flight must return only after that.
@@ -4689,7 +4689,7 @@ rt_preflight_repair() {
     *) t_bad "preflight: with the queue gone, it still waits for the dead run's part-2 to end" "$_pr_o // $(cat "$_pr/part.out")";;
   esac
 
-  # THE THIRD mac2 CASE: nothing at work, the queue empty -- its part-2 did
+  # THE THIRD REAL CASE: nothing at work, the queue empty -- its part-2 did
   # every document -- but the dead run's staged COPIES are still there, because
   # its cleanup never ran. The next hand-over collided with them (err 108).
   # They go (to the Trash); the watched folder and what else is in it stay.
@@ -4886,7 +4886,7 @@ rt_stamp_in_a_mirror() {
 
 # A part that fails writes its error into the flag a LIVE run watches, and the
 # live run aborts on it (err 066). The suite started parts with the real flag:
-# 760 lines of test errors had piled up in it on mac1, and a suite run on the
+# 760 lines of test errors had piled up in it once, and a suite run on the
 # scan host during a real OCR would have ended that OCR. The "live" flag here
 # is a copy's own, under a site.conf of the test's: the machine's real flag is
 # never read, so the result cannot depend on the host running the suite.
@@ -5126,7 +5126,7 @@ rt_stall_recovery() {
     t_bad "the wait loop consults cpu time, and OCRAPP_IDLE_GIVEUP=0 disables it" "not wired in"
   fi
 
-  # "stuck" is a RATE, not zero. Measured on mac2: an app sitting on a crash
+  # "stuck" is a RATE, not zero. Measured: an app sitting on a crash
   # dialog still burned 0.3 s of cpu per minute, so a test for cpu time
   # UNCHANGED never fired and the pipeline stalled anyway. Real work was 36 s
   # per minute. These numbers are that measurement, kept as a test.
@@ -5334,7 +5334,7 @@ rt_stale_batch() {
     # The corpus a REAL batch file yields: full staging paths beside fragments
     # of them, because the format stores a length byte in front of each path.
     # Demanding that every one be under staging refused for ever, and a
-    # leftover blocked two consecutive runs on mac2 while nothing looked wrong.
+    # leftover blocked two consecutive runs while nothing looked wrong.
     _frag="$_sb_t/store/com.test.app12.00/Untitled.FR12.0"
     _mk "$_frag" "$_sb_stage/2026-09-23_1023.11___scan.#1.pdf" \
         "/" "/Users" "/Users/" "/5K" "/g\\" "/user/Public/,ocr.i" "/2026-09-23_1023.11"
@@ -5472,8 +5472,8 @@ rt_concurrency_state() {
   _vd="$(_self_dir)"
   # ...and only in the tool's OWN repository, proven the way --version proves
   # it (the stamped parent commit is in it): a copy in a mirror without its own
-  # .git -- the container's py/my-ocr on mac2 -- otherwise compared the version
-  # with the container's tag 'pre-missing-feature' and failed every run.
+  # .git -- a copy inside another repository -- otherwise compared the version
+  # with that repository's own tags and failed every run.
   if ! git -C "$_vd" cat-file -e "${SCRIPT_PARENT:-$SCRIPT_COMMIT}^{commit}" 2>/dev/null; then
     t_ok "version check skipped (not this tool's own repository -- its tags are not its releases)"
   elif git -C "$_vd" rev-parse --git-dir >/dev/null 2>&1; then
@@ -6245,8 +6245,8 @@ COLLECT_INP_PATH="${TMP_PRE_INP_PATH_REALPATH##*/}"
 # set up the trap for a clean exit:
 # 15 (TERM) is the one that matters most and was missing: it is what kill,
 # pkill and launchd send, and every TERMed run died WITHOUT cleanup -- leaving
-# its mutex, its run files and an orphaned 'tail -f' behind (seven of them on
-# mac2, the oldest over a day old). 9 (KILL) is not listed: it cannot be trapped,
+# its mutex, its run files and an orphaned 'tail -f' behind (seven of them,
+# the oldest over a day old). 9 (KILL) is not listed: it cannot be trapped,
 # and listing it claimed a cleanup that could never happen.
 for i in 0 1 2 3 4 5 6 7 8 15; do trap "cleanup \"TRAP\" $i;" $i; done;
 

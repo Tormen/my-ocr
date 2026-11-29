@@ -137,9 +137,9 @@ v1.1 that drove ABBYY FineReader Pro 12 through an Automator Folder Action
 `--run-tests`; `my-ocr-finereader --help`). It is called directly; the only
 change from v1.1 is its own name in the workflow it writes.
 
-Where it works: on macOS 26 (mac1, 2026-10-25: a review scan in 47 s). On
-macOS 27 (mac2) Automator drops FineReader's step while it runs -- the Intel
-action loader fails building the step's interface -- so mac2 uses DEVONthink
+Where it works: on macOS 26 (2026-10-25: a review scan in 47 s). On
+macOS 27 Automator drops FineReader's step while it runs -- the Intel
+action loader fails building the step's interface -- so there it is DEVONthink
 only. FineReader 12 is an Intel app, and Rosetta ends with macOS 28 (Apple,
 support 102527): this engine has an end date, DEVONthink is the one that lasts.
 
@@ -149,7 +149,7 @@ it to Automator Runner, a helper that exists only inside the user's GUI login
 session. A job in `/Library/LaunchDaemons` runs in the system context --
 `UserName` changes the user, not the session -- so there `automator` exits
 255, "Couldn't communicate with a helper application", whatever the workflow
-does (mac2, 2026-09-02: the old `com.example.folderAction_my-ocr`). macOS
+does (seen 2026-09-02, with a LaunchDaemon starting it). macOS
 Folder Actions run in the session, which is why `setup` attaches the workflow
 to `,ocr.in` that way. The same holds for any Automator job, e.g. a scan
 pick-up.

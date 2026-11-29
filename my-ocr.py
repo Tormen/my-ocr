@@ -72,7 +72,7 @@ class Outside:
     dt_app: Path = Path("/Applications/DEVONthink.app")
     # DEVONthink's ABBYY OCR add-on, installed per user by DEVONthink > Install
     # Add-ons. Without it DEVONthink logs "Unable to OCR document" and its
-    # `ocr file` never answers (mac1, 2026-10-25: 2 x 600 s, then the scan
+    # `ocr file` never answers (2026-10-25: 2 x 600 s, then the scan
     # was filed as FAILED for what was the engine's fault).
     dt_ocr_helper: Path = Path.home() / "Library/Application Support/DEVONthink/Abbyy/DTOCRHelper.app"
     osascript: str = "/usr/bin/osascript"
@@ -569,12 +569,12 @@ def tag_producer(tools: Dict[str, str], path: Path, producer: str) -> str:
 # into the script text, so no name can break or change the script. Each one
 # answers on one tab-separated line: OK ... or ERR <number> <message>. The tab
 # is `sep`, made OUTSIDE the tell block: inside it, the word `tab` is one of
-# DEVONthink's own terms, and "OK" & tab & "0" came back as "OKtab0" (mac2,
+# DEVONthink's own terms, and "OK" & tab & "0" came back as "OKtab0" (seen
 # 2026-10-24).
 # The group must be NAMED: without one, DEVONthink opens a group SELECTOR
 # dialog and waits for a click nobody makes.
 # A DEVONthink that the call itself starts answers before its databases are
-# open: "Can't get inbox." (-1728, mac1 2026-10-25, the first call after
+# open: "Can't get inbox." (-1728, 2026-10-25, the first call after
 # launch). So every script that reaches the Inbox first waits for it -- up to
 # 60 s, after which the Inbox call fails and says so.
 _AS_WAIT_INBOX: Final = '''\
@@ -621,7 +621,7 @@ end run
 # What a run killed in the middle left in my-ocr's own group -- that group
 # only, never another record. The children are read ONCE (`get`) and deleted
 # from that list: a loop over the live `children of g` shifts under its own
-# deletes -- "Can't get item 2 of every child" (mac1, 2026-10-25, two
+# deletes -- "Can't get item 2 of every child" (2026-10-25, two
 # leftovers).
 _AS_SWEEP: Final = '''\
 -- my-ocr:sweep
@@ -718,7 +718,7 @@ def engine_problem(a: Answer) -> str:
 def dt_settings() -> Dict[str, str]:
     """DEVONthink's OCR settings as my-ocr depends on them, read from its
     preferences -- never by starting it. A box DEVONthink leaves at its default
-    has no key at all, so "no key" = on, and only `false` = off (seen on mac2,
+    has no key at all, so "no key" = on, and only `false` = off (seen
     2026-10-23: unticked -> false, ticked again -> key removed)."""
     r = _run(["/usr/bin/defaults", "export", DT_DEFAULTS, "-"])
     prefs: Dict[str, object] = {}
@@ -2220,7 +2220,7 @@ def t_applescript_words(t: T) -> None:
 
 def t_waits_for_inbox(t: T) -> None:
     """Started by the call itself, DEVONthink answers before its Inbox is open
-    and the run stopped on "Can't get inbox." (mac1, 2026-10-25). The stub
+    and the run stopped on "Can't get inbox." (2026-10-25). The stub
     engine cannot see that -- this test can: each script waits before its
     first word about the Inbox."""
     for name in ("_AS_OCR", "_AS_SWEEP"):
