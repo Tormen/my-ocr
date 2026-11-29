@@ -135,8 +135,18 @@ Recognition languages and the auto-corrections are DEVONthink's own settings
 `my-ocr-finereader.sh`, deployed as `my-ocr-finereader`, is the shell my-ocr
 v1.1 that drove ABBYY FineReader Pro 12 through an Automator Folder Action
 (`setup [go]`, `uninstall [go]`, `reset [go]`, `status`, its own
-`--run-tests`; `my-ocr-finereader --help`). It is called directly; the only
-change from v1.1 is its own name in the workflow it writes.
+`--run-tests`; `my-ocr-finereader --help`). It is called directly.
+
+What a site sets in its config (`my-ocr-finereader --create-config` prints
+every key; searched like my-ocr's, as `my-ocr-finereader.conf`):
+
+| key | default | meaning |
+|---|---|---|
+| `WORKFLOW_MY_OCR` | `/usr/local/bin/my-ocr-finereader` | the path the workflow calls it by -- where it is installed; `setup go` again after a change |
+| `STATE_GROUP` | `""` | the group its state and log files are given; `""` = the system's |
+| `NOTIFY_CMD` | `my-notify` | as above; a Folder Action has the system's `PATH` only, so a path when it is not found there |
+| `TRASH_CMD` | `/usr/bin/trash` | moves a file to the Trash, called as `<it> -- <file>`; not executable = moved there by `mv` instead |
+| `PDFINFO_CMD`, `PDFTOTEXT_CMD`, `QPDF_CMD`, `CONVERT_CMD` | under `/opt/homebrew/bin` | poppler, qpdf, ImageMagick |
 
 Where it works: on macOS 26 (2026-10-25: a review scan in 47 s). On
 macOS 27 Automator drops FineReader's step while it runs -- the Intel

@@ -6,7 +6,6 @@ US="${0##*/}";   # get filename without path
 
 NL="
 "
-. "/LINKS/default/my-cmdstrs" || { /usr/local/bin/my-notify -- "[$US] ERROR:" "FAILED [$?] TO ACCESS CMDSTRFILE. EXITING."; exit 1; }
 
 # --version identifies the exact BYTES being run, not just a hand-written
 # number: two copies that differ must never report the same string, so a stale
@@ -31,8 +30,8 @@ err() { ERR_CODE="$1"; [ -z "$2" ] && local msg="Please fix." || local msg="$2";
   #echo "$$|DBG: err() WHAT='$WHAT'"
   case "$WHAT" in part-1|part-2) # if --part-1 | --part-2  --> (i) NFY     --> (ii) create PARTx_ERRORED_FLAGFILE (for do_trigger_ocr() to find)!
     if [ $NFY ]; then
-      (echo "$$|"; echo "$$|LAUNCHING: \"$my_notify\" -- \"with below ERROR $ERR_CODE\"") 1>&2
-      "$my_notify" -- "ERROR $ERR_CODE [$exitCode]:" "$msg"
+      (echo "$$|"; echo "$$|LAUNCHING: \"$NOTIFY_CMD\" -- \"with below ERROR $ERR_CODE\"") 1>&2
+      "$NOTIFY_CMD" -- "ERROR $ERR_CODE [$exitCode]:" "$msg"
     fi
     echo "$$|$( date +"%Y-%m-%d_%H%M.%S") [$WHAT] ERROR $ERR_CODE [$exitCode]: $msg" >>"$PARTx_ERRORED_FLAGFILE" \
     || ( echo "$$|"; echo "$$|err() :: FAILED [$?] TO Create FLAGFILE '$PARTx_ERRORED_FLAGFILE'" ) 1>&2;;
@@ -88,35 +87,8 @@ FILELIST_PARAM="" # --file parameter
 FILELIST_CNT=0; # number of files in the FILELIST
 
 # for ALL parts:
-  my_notify="/usr/local/bin/my-notify"
-  c_touch="/usr/bin/touch" # needed by function touch()
-
-  # c_convert comes from /LINKS/default/my-cmdstrs, but that file differs per
-  # host -- on one machine it defines convert, on another it does not, and the
-  # JPEG/PNG health check then ran '' and died with 127 on an empty command.
-  # A declared capability must not depend on a config file being complete.
-  if [ -z "$c_pdfinfo" ] || [ ! -x "$c_pdfinfo" ]; then
-    for _cp in /opt/homebrew/bin/pdfinfo /usr/local/bin/pdfinfo /usr/bin/pdfinfo; do
-      [ -x "$_cp" ] && { c_pdfinfo="$_cp"; break; }
-    done
-  fi
-  # qpdf validates every object and stream, not just the trailer and page tree
-  # that pdfinfo reads -- which is exactly where a mangled OCR result hides.
-  if [ -z "$c_qpdf" ] || [ ! -x "$c_qpdf" ]; then
-    for _cq in /opt/homebrew/bin/qpdf /usr/local/bin/qpdf /usr/bin/qpdf; do
-      [ -x "$_cq" ] && { c_qpdf="$_cq"; break; }
-    done
-  fi
-  if [ -z "$c_pdftotext" ] || [ ! -x "$c_pdftotext" ]; then
-    for _ct in /opt/homebrew/bin/pdftotext /usr/local/bin/pdftotext /usr/bin/pdftotext; do
-      [ -x "$_ct" ] && { c_pdftotext="$_ct"; break; }
-    done
-  fi
-  if [ -z "$c_convert" ] || [ ! -x "$c_convert" ]; then
-    for _cc in /opt/homebrew/bin/convert /usr/local/bin/convert /usr/bin/convert; do
-      [ -x "$_cc" ] && { c_convert="$_cc"; break; }
-    done
-  fi
+  # The commands this script calls -- NOTIFY_CMD, TRASH_CMD, PDFINFO_CMD, ... --
+  # are settings: each has its default in default_config_content() below.
 
   OCRAPP_NAME="FineReader"
   # The macOS process that turns "a file appeared in the watched folder" into a
@@ -206,11 +178,6 @@ FILELIST_CNT=0; # number of files in the FILELIST
 # for setup / the Automator workflow it generates:
   WORKFLOW_DIR="/Users/${WHOAMI}/Library/Workflows/Applications/Folder Actions"
   WORKFLOW_NAME="my-ocr.workflow"
-  # The workflow's shell steps MUST invoke this exact path: cleanup() finds its
-  # own children by matching "/usr/local/bin/my-ocr-finereader --part-N" in ps
-  # output, so a different path here would leave those children unkilled.
-  # setup checks it. (/usr/local/bin/my-ocr is the Python my-ocr, on DEVONthink.)
-  WORKFLOW_MY_OCR="/usr/local/bin/my-ocr-finereader"
   # Shell for the workflow's Run Shell Script steps. This is NOT my-ocr's own
   # shell -- it is the glue Automator runs, and Automator accepts ONLY the
   # shells in its own list. /bin/dash is NOT one of them: the step then does
@@ -277,6 +244,32 @@ RESET_RETRY_TO="/Users/${WHOAMI}/Public/,ocr.retry"
 MOVE_FAILED_TO=""
 # Where the STUCK marker file lands when an OCR stalls.
 STUCK_MARKER_DIR="/Users/${WHOAMI}/Desktop"
+# The group every state and log file my-ocr creates is given (they are made
+# group-writable, so that several users can share one OCR queue).
+# "" = the group the system gives a new file.
+STATE_GROUP=""
+
+# ---- the commands my-ocr calls -------------------------------------------
+# The command an alert leaves through: a name found on the PATH, or a path.
+# Called as  <it> -- <subject> <text>  for a notification, and with
+# --mail <subject> <body>  behind those for a mail too. A Folder Action runs
+# with the system's PATH only, so name a path when it is not found there.
+NOTIFY_CMD="my-notify"
+# Moves what it is given to the Trash, called as  <it> -- <file>.
+TRASH_CMD="/usr/bin/trash"
+REALPATH_CMD="/bin/realpath"
+# poppler, qpdf and ImageMagick, where Homebrew puts them on Apple silicon.
+# qpdf validates every object and stream, not just the trailer and page tree
+# that pdfinfo reads -- which is exactly where a mangled OCR result hides.
+PDFINFO_CMD="/opt/homebrew/bin/pdfinfo"
+PDFTOTEXT_CMD="/opt/homebrew/bin/pdftotext"
+QPDF_CMD="/opt/homebrew/bin/qpdf"
+CONVERT_CMD="/opt/homebrew/bin/convert"
+# The path the workflow's shell steps call this script by -- where it is
+# installed. cleanup() finds its own children by this path in ps output, so
+# after a change run 'my-ocr setup go' again: a workflow still calling the
+# old path leaves children no cleanup would kill.
+WORKFLOW_MY_OCR="/usr/local/bin/my-ocr-finereader"
 
 # ---- what gets OCRed, and how ---------------------------------------------
 # Recognition languages, spelled as FineReader names them.
@@ -674,7 +667,7 @@ cleanup() { local rc=$?;
         # Match ANY interpreter: 'ps' shows whatever the shebang names, so
         # hard-coding it made this silently match nothing the moment the
         # shebang changed -- and cleanup would stop killing its own children.
-        w="[^ ]* /usr/local/bin/my-ocr-finereader --part-$a" # <<< this is how AUTOMATOR launches us
+        w="[^ ]* $WORKFLOW_MY_OCR --part-$a" # <<< this is how AUTOMATOR launches us
         pids="$(pgrep -f "^$w")"
         if [ -n "$pids" ]; then
           pkill -f "^$w" && echo "$$|      * '$w' [pid(s) $pids] -- Killed them on the way out :)" \
@@ -831,8 +824,8 @@ getOK() { local _ASKSTRING=$1;
 
 
 touch() {
-  $c_touch "$1" || err 065 "touch(): $c_touch '$1' FAILED [$?]"
-  chown :staff "$1" || err 068 "touch(): chown chown :staff '$1' FAILED [$?]"
+  /usr/bin/touch "$1" || err 065 "touch(): /usr/bin/touch '$1' FAILED [$?]"
+  [ -z "$STATE_GROUP" ] || chown ":$STATE_GROUP" "$1" || err 068 "touch(): chown ':$STATE_GROUP' '$1' FAILED [$?] (STATE_GROUP)"
   chmod g+w,o-rwx "$1" || err 069 "touch(): chmod g+w,o-rwx '$1' FAILED [$?]"
   return 0
 }
@@ -882,9 +875,9 @@ do_health_check() { INP_FP="$1"; EXPECTED_FILE_TYPE___REGEX="$2"; HEALTH_CHECK__
 
     # check health of INP_FP:
     case "$INP_FILE_TYPE___SHORT" in
-      JPEG|PNG|TIFF)  [ -n "$c_convert" ] && [ -x "$c_convert" ] \
-                   || err 152 "Cannot health-check '$INP_FILE_TYPE___SHORT': no 'convert' found (c_convert='$c_convert'). Install ImageMagick or set c_convert. PDFs are unaffected."
-                 cmd_str="'$c_convert' '$INP_FP -print 'Size: %wx%h\\\\n' null:";;
+      JPEG|PNG|TIFF)  [ -n "$CONVERT_CMD" ] && [ -x "$CONVERT_CMD" ] \
+                   || err 152 "Cannot health-check '$INP_FILE_TYPE___SHORT': no 'convert' found (CONVERT_CMD='$CONVERT_CMD'). Install ImageMagick or set CONVERT_CMD. PDFs are unaffected."
+                 cmd_str="'$CONVERT_CMD' '$INP_FP -print 'Size: %wx%h\\\\n' null:";;
       PDF)   inp_file_health="ok";
              [ $DBG ] && echo "${PFX} > PDF -> file /health/ check (pdfinfo) already done (see above Producer/Encrypted) and... PASSED!"
              break;;
@@ -898,8 +891,8 @@ do_health_check() { INP_FP="$1"; EXPECTED_FILE_TYPE___REGEX="$2"; HEALTH_CHECK__
       [ $DBG ] && echo "${PFX} > File /health/ check ($cmd_str) [without stderr]:"
     fi
     case "$INP_FILE_TYPE___SHORT" in
-      JPEG|PNG|TIFF)  inp_file_health="$("$c_convert" "$INP_FP" -print 'Size: %wx%h\n' null: 2>&5 )"; rc=$?;;
-      #PDF)   inp_file_health="$("$c_pdfinfo" "$INP_FP" 2>&5 )"; rc=$?;;
+      JPEG|PNG|TIFF)  inp_file_health="$("$CONVERT_CMD" "$INP_FP" -print 'Size: %wx%h\n' null: 2>&5 )"; rc=$?;;
+      #PDF)   inp_file_health="$("$PDFINFO_CMD" "$INP_FP" 2>&5 )"; rc=$?;;
     esac
     if [ -n "$inp_file_health" ]; then
       [ $DBG ] && echo "$inp_file_health"|sed -e "s/^/${PFX}   | /"
@@ -935,15 +928,15 @@ do_part_1() {
 $(cat "$QUEUED_FILE_MOVES_LOG"|sed -e "s/.*/$$|              | '&'/")"
 
 #    [ $DBG ] && echo "${PFX}FOUND LOCKFILE '$OCRAPP_LOCKFILE' !"
-    touch "$OCRAPP_LOCKFILE" || err 070 "Failed '$OCRAPP_LOCKFILE' (OCRAPP_LOCKFILE: touch, chmod :staff, chown g-w,o-rwx)"
+    touch "$OCRAPP_LOCKFILE" || err 070 "Failed '$OCRAPP_LOCKFILE' (OCRAPP_LOCKFILE: touch, group STATE_GROUP '$STATE_GROUP', chmod g+w,o-rwx)"
 
     echo "$$| >>> [part-1] Entering LOCKFILE '$OCRAPP_LOCKFILE' loop for '${OCRAPP_TIMEOUT}' sec ..."
     [ $DBG ] && echo "$$|              Wait until LOCKFILE '$OCRAPP_LOCKFILE' vanishes or (exists and is not empty anymore)."
-    "$my_notify" -- "PART-1 -- WARNING" "Entering LOCKFILE loop for '${OCRAPP_TIMEOUT}' sec ..."
+    "$NOTIFY_CMD" -- "PART-1 -- WARNING" "Entering LOCKFILE loop for '${OCRAPP_TIMEOUT}' sec ..."
     local i_max=$(( $OCRAPP_TIMEOUT * 1 ));
     local i=1; while [ -s "$OCRAPP_LOCKFILE" -a $i -le $i_max ]; do
            [ $DBG ] && echo "${PFX}timeout-counter='$i' / '$i_max', sleep 1 ..."
-           [ $(( $i % 300 )) -eq 0 ] && m="Still in LOCKFILE LOOP for max. further '$(( $i_max - $i ))' sec ..." && echo "${PFX} ... $m" && "$my_notify" -- "PART-1 -- WARNING" "$m"
+           [ $(( $i % 300 )) -eq 0 ] && m="Still in LOCKFILE LOOP for max. further '$(( $i_max - $i ))' sec ..." && echo "${PFX} ... $m" && "$NOTIFY_CMD" -- "PART-1 -- WARNING" "$m"
            sleep 1; i=$(( $i + 1 )); done
     [ "$i" -gt "$OCRAPP_TIMEOUT" ] && err 011 "TIMEOUT waiting for $OCRAPP_NAME!"
     echo "${PFX}Done with LOCKFILE loop.";
@@ -953,7 +946,7 @@ $(cat "$QUEUED_FILE_MOVES_LOG"|sed -e "s/.*/$$|              | '&'/")"
   [ $DBG ] && echo "$$| ~~~ [part-1] (1) Collecting files from (a) stdin, (b) from cli ('$FILELIST_PARAM'), (c) from '$COLLECT_INP_PATH'"
   [ $DBG ] && echo "$$| ~~~ [part-1] (1)  > Loop over all files: (i)  Healthcheck or FAIL after $S_HEALTH_CHECK___MAX_REPEAT trials"
   [ $DBG ] && echo "$$| ~~~ [part-1] (1)  > Loop over all files: (ii) Hand-through of filename > '$OCRAPP_LOCKFILE'"
-  touch "$OCRAPP_LOCKFILE" || err 031 "Failed '$OCRAPP_LOCKFILE' (OCRAPP_LOCKFILE: touch, chmod :staff, chown g-w,o-rwx)"
+  touch "$OCRAPP_LOCKFILE" || err 031 "Failed '$OCRAPP_LOCKFILE' (OCRAPP_LOCKFILE: touch, group STATE_GROUP '$STATE_GROUP', chmod g+w,o-rwx)"
   got_special_dir=0;
   #
   # <STDIN>
@@ -1037,7 +1030,7 @@ do_part_2() {
 
   : >"$REFUSED_FILES_LOG" 2>/dev/null   # this round's refusals, not the last one's
   : >"$NOTEXT_FILES_LOG"  2>/dev/null   # ...and this round's no-text findings
-  touch "$QUEUED_FILE_MOVES_LOG" || err 041 "Failed '$QUEUED_FILE_MOVES_LOG' (QUEUED_FILE_MOVES_LOG: touch, chmod :staff, chown g-w,o-rwx)"
+  touch "$QUEUED_FILE_MOVES_LOG" || err 041 "Failed '$QUEUED_FILE_MOVES_LOG' (QUEUED_FILE_MOVES_LOG: touch, group STATE_GROUP '$STATE_GROUP', chmod g+w,o-rwx)"
 
   ############################################################################################################
   ### --part-2 (0)
@@ -1080,7 +1073,7 @@ $(cat "$PROVIDED_FILES_FILELIST"|sed -e "s/.*/${PFX}   > '&'/")"
   [ -s "$OCRAPP_LOCKFILE" ] || err 021 "Empty (filelist in) LOCKFILE '$OCRAPP_LOCKFILE'. Should not be :("
   [ $DBG ] && echo "${PFX}FOUND LOCKFILE '$OCRAPP_LOCKFILE' !"
 
-  #"$my_notify" -- "PART-2 -- WARNING" "Entering $OCRAPP_NAME loop for '${OCRAPP_TIMEOUT}' sec ..."
+  #"$NOTIFY_CMD" -- "PART-2 -- WARNING" "Entering $OCRAPP_NAME loop for '${OCRAPP_TIMEOUT}' sec ..."
   if [ $DBG ]; then
     echo "$$|  ~~ [part-2] ${x}Loop over all files: Determine new_fn of <file> as expected OUTPUT file (in T_PATH '$T_PATH' with suffix '$OCRAPP_OUTPUT_SUFFIX')"
     echo "$$|  ~~ [part-2] ${x}Loop over all files: (i) Check if new_fn exists. If NO: WARNING, FAIL after loop // If YES:"
@@ -1096,7 +1089,7 @@ $(cat "$PROVIDED_FILES_FILELIST"|sed -e "s/.*/${PFX}   > '&'/")"
   local i_max=$(( $OCRAPP_TIMEOUT * 1 ));
   local OK_cnt=0;
   local i=1; while [ $OK_cnt -lt $total_cnt -a $i -le $i_max ]; do
-    [ $(( $i % 300 )) -eq 0 ] && m="Still in $OCRAPP_NAME LOOP for max. further '$(( $i_max - $i ))' sec ..." && echo "${PFX} ... $m" && "$my_notify" -- "PART-2 -- WARNING" "$m"
+    [ $(( $i % 300 )) -eq 0 ] && m="Still in $OCRAPP_NAME LOOP for max. further '$(( $i_max - $i ))' sec ..." && echo "${PFX} ... $m" && "$NOTIFY_CMD" -- "PART-2 -- WARNING" "$m"
 
     # (re)determine $need_to_find # <<< Note: OCRAPP_NAME shall NOT change filenames!
     while read fp; do
@@ -1236,8 +1229,8 @@ Should not be."
         #   3. the user is TOLD -- a silently refused document is the same as
         #      a lost one, and only a person can decide to rescan.
         _vo_dest="the queue"
-        if [ -n "$c_trash" ] && [ -x "$c_trash" ]; then
-          if "$c_trash" -- "$ocred_fp" >/dev/null 2>&1; then
+        if [ -n "$TRASH_CMD" ] && [ -x "$TRASH_CMD" ]; then
+          if "$TRASH_CMD" -- "$ocred_fp" >/dev/null 2>&1; then
             echo "$$| >>> [$WHAT]   bad result trashed (recoverable): '${ocred_fp##*/}'"
           else
             echo "$$| >>> [$WHAT]   WARNING :: could not trash the bad result '$ocred_fp'"
@@ -1262,7 +1255,7 @@ Should not be."
           _vo_dest="${orig_fp%/*}"
         fi
 
-        [ -x "$my_notify" ] && "$my_notify" -- \
+        command -v "$NOTIFY_CMD" >/dev/null 2>&1 && "$NOTIFY_CMD" -- \
           "[my-ocr] OCR REFUSED: ${orig_fp##*/}" \
           "$VERIFY_WHY
 
@@ -1291,8 +1284,8 @@ looked at, and probably scanned again." >/dev/null 2>&1
           echo "$$| >>> [$WHAT] no text found in '${orig_fp##*/}' -- nothing to OCR on this page."
           echo "$$| >>> [$WHAT]   ORIGINAL kept and tagged as $OCRAPP_PRODUCER_TAG output, so a later"
           echo "$$| >>> [$WHAT]   run knows it has been through OCR. The result is discarded:"
-          if [ -n "$c_trash" ] && [ -x "$c_trash" ]; then
-            if "$c_trash" -- "$ocred_fp" >/dev/null 2>&1; then
+          if [ -n "$TRASH_CMD" ] && [ -x "$TRASH_CMD" ]; then
+            if "$TRASH_CMD" -- "$ocred_fp" >/dev/null 2>&1; then
               echo "$$| >>> [$WHAT]   result trashed (recoverable): '${ocred_fp##*/}'"
             else
               echo "$$| >>> [$WHAT]   WARNING :: could not trash the result '$ocred_fp'"
@@ -1318,8 +1311,8 @@ looked at, and probably scanned again." >/dev/null 2>&1
 
       if [ "$orig_fp" = "$result_fp" ]; then # ... we trash BEFORE we move (in order to make place for the move)!
         # TRASH does NOT work on NETWORK SHARES !
-        #[ $DBG ] && echo "${PFX}   --> \"$c_trash\" -- \"$orig_fp\"(==orig_fp)"
-        #"$c_trash" -- "$orig_fp" || err 175 "FAILED to \"$c_trash\" -- \"$orig_fp\""
+        #[ $DBG ] && echo "${PFX}   --> \"$TRASH_CMD\" -- \"$orig_fp\"(==orig_fp)"
+        #"$TRASH_CMD" -- "$orig_fp" || err 175 "FAILED to \"$TRASH_CMD\" -- \"$orig_fp\""
 
         [ $DBG ] && echo "${PFX}   --> \"/bin/mv\" -- \"$orig_fp\"(==orig_fp) $TRASH_DIR/"
         trash_by_mv "$orig_fp" || err 033 "FAILED to move \"$orig_fp\" into the Trash: $_tm_err"
@@ -1337,8 +1330,8 @@ looked at, and probably scanned again." >/dev/null 2>&1
       last_file="$result_fp" # <<< in preparation of next step: The file to REVEAL IN FINDER.
 
       if [ "$orig_fp" != "$result_fp" ]; then # ... if they did NOT match, then we trash NOW as we already did move the OCRed file in place!
-        #[ $DBG ] && echo "${PFX}   --> \"$c_trash\" -- \"$orig_fp\"(==orig_fp)"
-        #"$c_trash" -- "$orig_fp" || err 176 "FAILED to \"$c_trash\" -- \"$orig_fp\""
+        #[ $DBG ] && echo "${PFX}   --> \"$TRASH_CMD\" -- \"$orig_fp\"(==orig_fp)"
+        #"$TRASH_CMD" -- "$orig_fp" || err 176 "FAILED to \"$TRASH_CMD\" -- \"$orig_fp\""
 
         [ $DBG ] && echo "${PFX}   --> \"/bin/mv\" -- \"$orig_fp\"(==orig_fp) ~/.Trash/"
         "/bin/mv" -- "$orig_fp" ~/.Trash/ || err 079 "FAILED to \"/bin/mv\" -- \"$orig_fp\" ~/.Trash/"
@@ -1447,7 +1440,7 @@ prepare_file_for_ocr() { local fp="$1"; local cnt="$2";  local expected_path="$3
   if [ $DBG ]; then echo "$fn" >> "$DBG_GOTTEN_FILES_FILELIST$WHAT" || err 100; fi
 
   # We need real_fp for entry in QUEUED_FILE_MOVES_LOG) !
-  real_fp="$( "$c_realpath" "$fp" )" || err 059 "FAILED [$?] to run '\"$c_realpath\" \"$fp\"' (pwd='$(pwd)'). Should not be."
+  real_fp="$( "$REALPATH_CMD" "$fp" )" || err 059 "FAILED [$?] to run '\"$REALPATH_CMD\" \"$fp\"' (pwd='$(pwd)'). Should not be."
 
   # check file type of INP_FP:
   cmd_str="file --brief \"$real_fp\""; INP_FILE_TYPE="$(file --brief "$real_fp")" || err 117; [ -z "$INP_FILE_TYPE" ] && err 118;
@@ -1465,7 +1458,7 @@ prepare_file_for_ocr() { local fp="$1"; local cnt="$2";  local expected_path="$3
 
   if [ "$WHAT" = "trigger-OCR" ]; then
     case "$fn_last_suffix" in [pP][dD][fF]) 
-      pdfinfo="$( [ $DBG ] || exec 2>/dev/null; "$c_pdfinfo" "$fp")" || err 062 "Failed to run '$c_pdfinfo' '$fp'"
+      pdfinfo="$( [ $DBG ] || exec 2>/dev/null; "$PDFINFO_CMD" "$fp")" || err 062 "Failed to run '$PDFINFO_CMD' '$fp'"
       prod="$( echo "$pdfinfo"|grep "^Producer:"|sed -n 's/^Producer:[[:space:]]*//p' )"
       encr="$( echo "$pdfinfo"|grep "^Encrypted:"|sed -n 's/^Encrypted:[[:space:]]*//p' )"
       [ "$encr" = "no" ] && encrypted="" && details=" (Producer: '$prod', unencrypted)" || { encrypted=1; details=" (Producer: '$prod', encrypted[$encr])"; }
@@ -1563,7 +1556,7 @@ prepare_file_for_ocr() { local fp="$1"; local cnt="$2";  local expected_path="$3
 # stderr is NOT redirected: if my-notify cannot alert, that belongs in the log
 # -- it is the one failure we must not lose. Returns my-notify's exit status.
 send_alert() { # $1 = subject, $2 = notification text, $3 = mail body
-  "$my_notify" -- "$1" "$2" --mail "$1" "$3"
+  "$NOTIFY_CMD" -- "$1" "$2" --mail "$1" "$3"
 }
 
 # Three channels, because each one alone can be missed: a notification for
@@ -1850,7 +1843,7 @@ ocrapp_clear_stale_batch() { # $1 = staging prefix (nothing outside it is ours)
     # the staging prefix decides what is ours, so nothing else may be assumed.
     #
     # The parse also yields FRAGMENTS -- '/', '/Users', '/5K', '/g\',
-    # '/user/Public/,ocr.i' -- because a path stored behind a length byte is seen
+    # '/alice/Public/,ocr.i' -- because a path stored behind a length byte is seen
     # from its inner slashes too. Requiring EVERY extracted string to be under
     # staging therefore refuses for ever, and that is not hypothetical: a
     # leftover blocked two consecutive runs while this cleaner reported nothing
@@ -1886,8 +1879,8 @@ _EOSB_
         continue
       fi
     fi
-    if [ -n "$c_trash" ] && [ -x "$c_trash" ]; then
-      if "$c_trash" -- "$_sb_d" >/dev/null 2>&1; then
+    if [ -n "$TRASH_CMD" ] && [ -x "$TRASH_CMD" ]; then
+      if "$TRASH_CMD" -- "$_sb_d" >/dev/null 2>&1; then
         echo "$$| >>> [trigger-OCR] $OCRAPP_NAME: cleared leftover document [${_sb_why:-$_sb_mine of $_sb_n path(s) from staging, 0 file(s) of yours}] -- trashed '$_sb_d'"
       else
         echo "$$| >>> [trigger-OCR] $OCRAPP_NAME: WARNING could not trash leftover '$_sb_d' -- its recovery dialog may block the run"
@@ -1954,18 +1947,18 @@ Should not be."
   # It is per-invocation now, so it MUST be cleaned up: a shared name was
   # simply reused, a $$ name accumulates one file per run for ever.
   schedule_for_cleanup "$ENCRYPTED_PDFS_FILELIST"
-  touch "$ENCRYPTED_PDFS_FILELIST" || err 116 "Failed [$?] to create ENCRYPTED_PDFS_FILELIST '$ENCRYPTED_PDFS_FILELIST' (touch, chmod :staff, chown g-w,o-rwx)"
+  touch "$ENCRYPTED_PDFS_FILELIST" || err 116 "Failed [$?] to create ENCRYPTED_PDFS_FILELIST '$ENCRYPTED_PDFS_FILELIST' (touch, group STATE_GROUP '$STATE_GROUP', chmod g+w,o-rwx)"
   printf "">"$ENCRYPTED_PDFS_FILELIST" || err 077 "Failed [ $?] to erase ENCRYPTED_PDFS_FILELIST (printf "">'$ENCRYPTED_PDFS_FILELIST'). Should not be."
 
   WE_CREATED_OCRAPP_LOCKFILE=1;
   schedule_for_cleanup "$OCRAPP_LOCKFILE" # <<< as WE created it --> when we quit, the LOCKFILE should go down with us.
-  touch "$OCRAPP_LOCKFILE" || err 076 "Failed [$?] to create OCRAPP_LOCKFILE '$OCRAPP_LOCKFILE' (touch, chmod :staff, chown g-w,o-rwx)";
+  touch "$OCRAPP_LOCKFILE" || err 076 "Failed [$?] to create OCRAPP_LOCKFILE '$OCRAPP_LOCKFILE' (touch, group STATE_GROUP '$STATE_GROUP', chmod g+w,o-rwx)";
   [ $DBG ] && echo "${PFX}Created OCRAPP_LOCKFILE '$OCRAPP_LOCKFILE'."
 
   # to make AUTOMATOR also DBG / FORCE:
   if [ $DBG ]; then
     schedule_for_cleanup "$DBG_FLAGFILE"
-    touch "$DBG_FLAGFILE" || err 048 "Failed [$?] to create DBG_FLAGFILE '$DBG_FLAGFILE' (touch, chmod :staff, chown g-w,o-rwx)";
+    touch "$DBG_FLAGFILE" || err 048 "Failed [$?] to create DBG_FLAGFILE '$DBG_FLAGFILE' (touch, group STATE_GROUP '$STATE_GROUP', chmod g+w,o-rwx)";
     [ $DBG ] && echo "${PFX}Created DBG_FLAGFILE '$DBG_FLAGFILE'."
   fi
   # A terminal on ANY of the three streams means a person started this; stdin
@@ -1979,7 +1972,7 @@ Should not be."
 
   if [ $FORCE_ORC ]; then
     schedule_for_cleanup "$FORCE_FLAGFILE"
-    touch "$FORCE_FLAGFILE" || err 061 "Failed [$?] to create FORCE_FLAGFILE '$FORCE_FLAGFILE' (touch, chmod :staff, chown g-w,o-rwx)";
+    touch "$FORCE_FLAGFILE" || err 061 "Failed [$?] to create FORCE_FLAGFILE '$FORCE_FLAGFILE' (touch, group STATE_GROUP '$STATE_GROUP', chmod g+w,o-rwx)";
     [ $DBG ] && echo "${PFX}Created FORCE_FLAGFILE '$FORCE_FLAGFILE'."
   fi
 
@@ -1990,13 +1983,13 @@ Should not be."
   schedule_for_cleanup "$PARTx_ERRORED_FLAGFILE"
   touch "$PARTx_ERRORED_FLAGFILE" || err 027
 
-  touch "$QUEUED_FILE_MOVES_LOG" || err 042 "Failed [$?] to create QUEUED_FILE_MOVES_LOG '$QUEUED_FILE_MOVES_LOG' (touch, chmod :staff, chown g-w,o-rwx)"
+  touch "$QUEUED_FILE_MOVES_LOG" || err 042 "Failed [$?] to create QUEUED_FILE_MOVES_LOG '$QUEUED_FILE_MOVES_LOG' (touch, group STATE_GROUP '$STATE_GROUP', chmod g+w,o-rwx)"
   [ $DBG ] && echo "${PFX}Created QUEUED_FILE_MOVES_LOG '$QUEUED_FILE_MOVES_LOG'."
 
 
   ### --trigger-ocr (1) CHECK IF OCRAPP IS ALREADY RUNNING
   [ $DBG ] && x="(1) " || x="";
-  touch "$OCRAPP_STATEFILE" || err 040 "Failed '$OCRAPP_STATEFILE' (OCRAPP_STATEFILE: touch, chmod :staff, chown g-w,o-rwx)"
+  touch "$OCRAPP_STATEFILE" || err 040 "Failed '$OCRAPP_STATEFILE' (OCRAPP_STATEFILE: touch, group STATE_GROUP '$STATE_GROUP', chmod g+w,o-rwx)"
   local ocrapp_pids="$( pgrep -x "$OCRAPP_NAME"|xargs echo )"
   [ $DBG ] && echo "$$|  ~~ [trigger-OCR] (1) $OCRAPP_NAME already running? Found PID(s) '$ocrapp_pids'."
   echo "$ocrapp_pids">"$OCRAPP_STATEFILE" || err 020 "Failed to create OCRAPP_STATEFILE '$OCRAPP_STATEFILE'"
@@ -2097,7 +2090,7 @@ _EOF_
     mv "$AUTOMATOR_LOG" "${AUTOMATOR_LOG}.bkp" || err 049 "Failed creating backup of last AUTOMATOR_LOG '$AUTOMATOR_LOG'"
     [ $DBG ] && echo "${PFX}   ~ Moved '$AUTOMATOR_LOG' to '$AUTOMATOR_LOG.bkp'"
   fi
-  touch "$AUTOMATOR_LOG" || err 051 "Failed '$AUTOMATOR_LOG' (LOG: touch, chmod :staff, chown g-w,o-rwx)"
+  touch "$AUTOMATOR_LOG" || err 051 "Failed '$AUTOMATOR_LOG' (LOG: touch, group STATE_GROUP '$STATE_GROUP', chmod g+w,o-rwx)"
   [ $DBG ] && echo "${PFX}   ~ Touched fresh '$AUTOMATOR_LOG'"
 
   if [ -z "$LOG" ]; then
@@ -2377,12 +2370,14 @@ rt_cleanup_pattern_interpreter_agnostic() {
     t_bad "cleanup pattern finds a child under ANY interpreter" \
           "agnostic=$_agnostic (want >=1), hardcoded=$_hardcoded (want 0)"
   fi
-  # and the source must not have gone back to naming an interpreter
-  if grep -q 'w="\[\^ \]\* /usr/local/bin/my-ocr-finereader --part-\$a"' "$0"; then
-    t_ok "cleanup pattern is not tied to an interpreter name"
+  # and the source must not have gone back to naming an interpreter -- nor a
+  # path of its own: the workflow calls WORKFLOW_MY_OCR, so cleanup looks for that
+  # shellcheck disable=SC2016  # matching literal source text: $ must not expand
+  if grep -q 'w="\[\^ \]\* \$WORKFLOW_MY_OCR --part-\$a"' "$0"; then
+    t_ok "cleanup pattern is not tied to an interpreter name, and looks for the path the workflow calls"
   else
-    t_bad "cleanup pattern is not tied to an interpreter name" \
-          "$(grep -n 'my-ocr --part-\$a"' "$0" | head -1)"
+    t_bad "cleanup pattern is not tied to an interpreter name, and looks for the path the workflow calls" \
+          "$(grep -n ' --part-\$a"' "$0" | head -n 1)"
   fi
 }
 
@@ -2501,7 +2496,7 @@ rt_wait_is_evidence_based() {
   # the alert must reach all three channels
   _a="$(awk '/^alert_stuck\(\)/,/^}/; /^send_alert\(\)/,/^}/' "$0")"
   _n=0
-  case "$_a" in *'"$my_notify" --'*)   _n=$(( $_n + 1 ));; esac
+  case "$_a" in *'"$NOTIFY_CMD" --'*)   _n=$(( $_n + 1 ));; esac
   case "$_a" in *'--mail'*)            _n=$(( $_n + 1 ));; esac
   case "$_a" in *STUCK_MARKER_DIR*)    _n=$(( $_n + 1 ));; esac
   [ "$_n" = 3 ] && t_ok "a stall alerts on all three channels (notify, mail, marker)" \
@@ -2712,8 +2707,8 @@ build_id() {
 # printed verbatim. Git first (exact in a checkout), the stamp second (a
 # deployed copy has no git; it lags one release step, because stamping
 # happens before the tag exists).
-# The directory holding the REAL file, symlinks resolved. /usr/local/bin/<tool> is
-# a farm link into ANOTHER repo, so asking git from there answers about THAT
+# The directory holding the REAL file, symlinks resolved. An installed link may
+# point into ANOTHER repo, so asking git from there answers about THAT
 # repo -- and once it has a tag of its own, this tool would report a stranger's
 # release as its own.
 _self_dir() {
@@ -2732,8 +2727,8 @@ do_version() {
   _bid="$(build_id)"
   _vd="$(git -c safe.directory='*' -C "$(_self_dir)" describe --tags --long 2>/dev/null)"
   # describe answers about WHERE this file sits, not about what it is: a copy
-  # dropped in a foreign repo gets THAT repo's tags (/opt/deploy is one, and
-  # it holds the copies my-rollout promotes). The stamped PARENT is the
+  # dropped in a foreign repo gets THAT repo's tags (a deployment tree kept
+  # in git is one). The stamped PARENT is the
   # proof -- a repo that does not have it is not this tool's repo. Not
   # SCRIPT_COMMIT: that one only ever existed in the clone that stamped, so
   # every other checkout of the real repo was taken for a foreign one.
@@ -2766,10 +2761,10 @@ do_version() {
 
 # --test-mail: ONE alert through send_alert(), the call the real STUCK alerts
 # make -- a notification and a mail -- so a passing test says something about
-# them. my-ocr has no config file; the recipient is my-notify's own default.
+# them. The recipient is the alert command's own default.
 do_test_mail() {
-  [ -x "$my_notify" ] || err 154 "my_notify='$my_notify' is not executable."
-  _tm_to="the my-notify default recipient"
+  command -v "$NOTIFY_CMD" >/dev/null 2>&1 || err 154 "NOTIFY_CMD='$NOTIFY_CMD' is no command found on the PATH, and no executable file."
+  _tm_to="$NOTIFY_CMD's default recipient"
   send_alert "$US test mail" "test alert -- a test mail went out too" \
 "This is a test mail from '$US --test-mail'. It went out through
 send_alert(), the call my-ocr's real STUCK alerts use.
@@ -2777,11 +2772,11 @@ send_alert(), the call my-ocr's real STUCK alerts use.
 Host:    $(hostname -s)
 User:    $(id -un)
 Time:    $(date '+%Y-%m-%d %H:%M:%S %Z')
-Config:  none -- my-ocr keeps its settings in the script: $0
+Config:  ${CONFIG_FILE:-none, the built-in defaults}
 Version: $(do_version)"
   _tm_rc=$?
-  [ "$_tm_rc" -eq 0 ] || err 155 "test mail to $_tm_to NOT sent [my-notify rc $_tm_rc]"
-  echo " >>> test mail sent to $_tm_to [my-notify rc $_tm_rc]"
+  [ "$_tm_rc" -eq 0 ] || err 155 "test mail to $_tm_to NOT sent [$NOTIFY_CMD rc $_tm_rc]"
+  echo " >>> test mail sent to $_tm_to [$NOTIFY_CMD rc $_tm_rc]"
   return 0
 }
 
@@ -2798,8 +2793,8 @@ do_stamp_version() {
   _dir="$(cd "$(dirname "$0")" && pwd)" || err 141 "Cannot resolve own directory."
   git -C "$_dir" rev-parse --git-dir >/dev/null 2>&1 \
     || err 142 "Not inside a git checkout -- nothing to stamp."
-  # my-ocr has its own repository. A copy inside ANOTHER one -- the /usr/local/src
-  # mirror, on a machine without my-ocr's checkout -- must not stamp: the amend
+  # my-ocr has its own repository. A copy inside ANOTHER one -- a repository
+  # that mirrors it, on a machine without my-ocr's checkout -- must not stamp: the amend
   # would rewrite that repository's commit and record its shas (2026-11-19).
   _top="$(git -C "$_dir" rev-parse --show-toplevel 2>/dev/null)"
   [ "$(cd "$_top" 2>/dev/null && pwd -P)" = "$(cd "$_dir" && pwd -P)" ] \
@@ -2911,7 +2906,7 @@ stale_run_files() {
 doc_facts() { # $1 = file
   _df_b="$(wc -c <"$1" 2>/dev/null | tr -d ' ')"
   _df_p="$(pages_of "$1")"
-  _df_t="$("$c_pdftotext" "$1" - 2>/dev/null)"
+  _df_t="$("$PDFTOTEXT_CMD" "$1" - 2>/dev/null)"
   _df_w="$(printf '%s' "$_df_t" | wc -w | tr -d ' ')"
   _df_c="$(printf '%s' "$_df_t" | tr -d '[:space:]' | wc -c | tr -d ' ')"
   printf '%s B, %s pages, %s words, %s chars' \
@@ -2959,7 +2954,7 @@ stranded_verdict() { # $1 = stranded file, $2 = "go" or ""
     if [ "$2" != "go" ]; then
       echo "        -> byte-identical to its $_sv_lbl copy: WOULD TRASH it (recoverable from the Trash)"; return 0
     fi
-    if [ -n "$c_trash" ] && [ -x "$c_trash" ] && "$c_trash" -- "$1" >/dev/null 2>&1; then
+    if [ -n "$TRASH_CMD" ] && [ -x "$TRASH_CMD" ] && "$TRASH_CMD" -- "$1" >/dev/null 2>&1; then
       echo "        -> byte-identical to its $_sv_lbl copy: TRASHED it -- in the Trash, recoverable"; return 0
     fi
     echo "        -> byte-identical to its $_sv_lbl copy, but it could NOT be trashed: kept where it is"
@@ -3044,7 +3039,7 @@ nudge_handover() { # $1 = staging dir inside the watched folder, $2 = a path out
 # Pages in a file. A picture is one page; "" means we could not tell.
 pages_of() { # $1 = file
   case "$(file --brief "$1" 2>/dev/null | cut -f1 -d' ')" in
-    PDF)           "$c_pdfinfo" "$1" 2>/dev/null | awk '/^Pages:/{print $2; exit}' ;;
+    PDF)           "$PDFINFO_CMD" "$1" 2>/dev/null | awk '/^Pages:/{print $2; exit}' ;;
     JPEG|PNG|TIFF) echo 1 ;;
     *)             echo "" ;;
   esac
@@ -3074,9 +3069,9 @@ pages_of() { # $1 = file
 tag_as_ocred() { # $1 = PDF to tag. 0 = tagged, 1 = could not (TAG_WHY says why)
   TAG_WHY=""
   _tg_f="$1"
-  { [ -n "$c_qpdf" ] && [ -x "$c_qpdf" ]; }   || { TAG_WHY="no qpdf";    return 1; }
+  { [ -n "$QPDF_CMD" ] && [ -x "$QPDF_CMD" ]; }   || { TAG_WHY="no qpdf";    return 1; }
   [ -x /usr/bin/python3 ]                     || { TAG_WHY="no python3"; return 1; }
-  _tg_before="$("$c_pdfinfo" "$_tg_f" 2>/dev/null | awk '/^Pages:/{print $2; exit}')"
+  _tg_before="$("$PDFINFO_CMD" "$_tg_f" 2>/dev/null | awk '/^Pages:/{print $2; exit}')"
 
   # temps beside the file: an atomic mv must stay on one filesystem
   _tg_j="$_tg_f.my-ocr-tag.$$.json"
@@ -3084,7 +3079,7 @@ tag_as_ocred() { # $1 = PDF to tag. 0 = tagged, 1 = could not (TAG_WHY says why)
   _tg_m="$_tg_f.my-ocr-tag.$$.mode"
   rm -f "$_tg_j" "$_tg_n" "$_tg_m"
 
-  if ! "$c_qpdf" "$_tg_f" --json-output "$_tg_j" 2>/dev/null; then
+  if ! "$QPDF_CMD" "$_tg_f" --json-output "$_tg_j" 2>/dev/null; then
     rm -f "$_tg_j"; TAG_WHY="qpdf could not read it as JSON"; return 1
   fi
   if ! /usr/bin/python3 - "$_tg_j" "$OCRAPP_PRODUCER_TAG (my-ocr: no text found -- original kept)" <<'_EOTAG_'
@@ -3107,7 +3102,7 @@ _EOTAG_
   then
     rm -f "$_tg_j"; TAG_WHY="could not set /Producer in the JSON"; return 1
   fi
-  if ! "$c_qpdf" "$_tg_f" --update-from-json="$_tg_j" "$_tg_n" 2>/dev/null; then
+  if ! "$QPDF_CMD" "$_tg_f" --update-from-json="$_tg_j" "$_tg_n" 2>/dev/null; then
     rm -f "$_tg_j" "$_tg_n"; TAG_WHY="qpdf could not write the tagged copy"; return 1
   fi
   rm -f "$_tg_j"
@@ -3115,13 +3110,13 @@ _EOTAG_
   # VERIFY BEFORE INSTALLING. This overwrites a document that is in no other
   # danger, so it may only proceed on proof: it still parses, it kept every
   # page, and qpdf still calls it sound.
-  _tg_after="$("$c_pdfinfo" "$_tg_n" 2>/dev/null | awk '/^Pages:/{print $2; exit}')"
+  _tg_after="$("$PDFINFO_CMD" "$_tg_n" 2>/dev/null | awk '/^Pages:/{print $2; exit}')"
   if [ -z "$_tg_after" ] || [ "$_tg_after" != "$_tg_before" ]; then
     rm -f "$_tg_n"
     TAG_WHY="the tagged copy has ${_tg_after:-no readable} page(s), not $_tg_before"
     return 1
   fi
-  "$c_qpdf" --check "$_tg_n" >/dev/null 2>&1
+  "$QPDF_CMD" --check "$_tg_n" >/dev/null 2>&1
   case "$?" in
     0|3) ;;
     *) rm -f "$_tg_n"; TAG_WHY="the tagged copy does not survive qpdf --check"; return 1 ;;
@@ -3147,14 +3142,14 @@ verify_ocr_result() { # $1 = result, $2 = original.  0 = usable, 1 = refuse
   # These tools are REQUIRED, not optional: a result that cannot be verified is
   # about to replace an original that is then trashed. setup refuses to install
   # without them, so reaching this without one means the host changed since.
-  for _vo_t in "$c_pdfinfo" "$c_qpdf" "$c_pdftotext"; do
+  for _vo_t in "$PDFINFO_CMD" "$QPDF_CMD" "$PDFTOTEXT_CMD"; do
     [ -n "$_vo_t" ] && [ -x "$_vo_t" ] && continue
     err 153 "Cannot verify the OCR result: pdfinfo/qpdf/pdftotext are all required
-(c_pdfinfo='$c_pdfinfo' c_qpdf='$c_qpdf' c_pdftotext='$c_pdftotext').
+(PDFINFO_CMD='$PDFINFO_CMD' QPDF_CMD='$QPDF_CMD' PDFTOTEXT_CMD='$PDFTOTEXT_CMD').
 Install them (brew install poppler qpdf) and re-run '$US setup'. Refusing to
 replace an original with a result nothing has checked."
   done
-  if ! "$c_pdfinfo" "$1" >/dev/null 2>&1; then
+  if ! "$PDFINFO_CMD" "$1" >/dev/null 2>&1; then
     VERIFY_WHY="it does not parse as a PDF"; return 1
   fi
   _vo_out="$(pages_of "$1")"
@@ -3166,7 +3161,7 @@ replace an original with a result nothing has checked."
   if [ -n "$_vo_in" ] && [ "$_vo_out" -lt "$_vo_in" ]; then
     VERIFY_WHY="it LOST pages -- $_vo_in went in, $_vo_out came out"; return 1
   fi
-  _vo_prod="$("$c_pdfinfo" "$1" 2>/dev/null | awk -F': *' '/^Producer:/{print $2; exit}')"
+  _vo_prod="$("$PDFINFO_CMD" "$1" 2>/dev/null | awk -F': *' '/^Producer:/{print $2; exit}')"
   case "$_vo_prod" in
     *"$OCRAPP_PRODUCER_TAG"*) ;;
     *) VERIFY_WHY="it was not produced by $OCRAPP_NAME (Producer: '${_vo_prod:-none}')"; return 1 ;;
@@ -3175,7 +3170,7 @@ replace an original with a result nothing has checked."
   # Structure: qpdf walks every object and stream. pdfinfo reads only the
   # trailer, catalog and page tree, so a valid catalog over damaged content
   # passes it and fails here -- which is the shape a mangled result takes.
-  "$c_qpdf" --check "$1" >/dev/null 2>&1
+  "$QPDF_CMD" --check "$1" >/dev/null 2>&1
   _vo_q=$?
   # qpdf's exit codes are graded and MUST be read as such:
   #   0 = clean, 3 = warnings only, 2 (and anything else) = real damage.
@@ -3194,7 +3189,7 @@ replace an original with a result nothing has checked."
   # photograph, a blank sheet), not a fault in the run. Refusing it filed
   # perfectly good scans under FAILED and told the user the OCR had failed.
   # Flag it so the caller can file it AND report it on its own line.
-  _vo_tx="$("$c_pdftotext" "$1" - 2>/dev/null | tr -d '[:space:]' | wc -c | tr -d ' ')"
+  _vo_tx="$("$PDFTOTEXT_CMD" "$1" - 2>/dev/null | tr -d '[:space:]' | wc -c | tr -d ' ')"
   case "$_vo_tx" in ''|*[!0-9]*) _vo_tx=0 ;; esac
   [ "$_vo_tx" -eq 0 ] && VERIFY_NOTEXT=1
   if [ -n "$_vo_in" ] && [ "$_vo_out" -gt "$_vo_in" ]; then
@@ -3294,7 +3289,7 @@ preflight_dead_queue() {
       [ -d "$_pf_d" ] || continue
       is_watched_folder "$_pf_d" && continue
       rm -f "$_pf_d/.DS_Store"; rmdir "$_pf_d" 2>/dev/null && continue
-      if [ -n "$c_trash" ] && [ -x "$c_trash" ] && "$c_trash" -- "$_pf_d" >/dev/null 2>&1; then
+      if [ -n "$TRASH_CMD" ] && [ -x "$TRASH_CMD" ] && "$TRASH_CMD" -- "$_pf_d" >/dev/null 2>&1; then
         echo "$$| >>> [trigger-OCR] the run that is gone left its staged copies in '$_pf_d' -- its part-2 is done with them: TRASHED them, as its own cleanup would have"
       else
         echo "$$| >>> [trigger-OCR] the run that is gone left its staged copies in '$_pf_d', and they could NOT be trashed -- '$US reset' shows them"
@@ -3558,13 +3553,6 @@ setup_write_workflow() {
     /usr/bin/perl|/usr/bin/ruby|/usr/local/bin/python|/usr/local/bin/python3) ;;
     *) err 139 "WORKFLOW_SHELL '$WORKFLOW_SHELL' is not one Automator accepts. Its Run Shell Script step silently does nothing with any other shell. Use one of: /bin/zsh /bin/sh /bin/bash /bin/ksh /bin/csh /bin/tcsh." ;;
   esac
-
-  # The shell steps must call the path cleanup() greps for, or it cannot kill
-  # its own children. Compare the two rather than trusting they still agree.
-  if ! grep -q "w=\"\[\^ \]\* $WORKFLOW_MY_OCR --part-\$a\"" "$0"; then
-    echo "    > WARNING: WORKFLOW_MY_OCR is '$WORKFLOW_MY_OCR' but cleanup() looks"
-    echo "               for a different path -- children may survive a kill."
-  fi
 
   if [ -z "$_su_go" ]; then
     echo "    > WOULD WRITE a THREE-step workflow into '$_sw_wf':"
@@ -3938,8 +3926,8 @@ _EOUN_
     echo "    > not present -- nothing to remove"
   elif [ -z "$_uu_go" ]; then
     echo "    > WOULD REMOVE it (to the Trash, so it stays recoverable)"
-  elif [ -n "$c_trash" ] && [ -x "$c_trash" ]; then
-    if "$c_trash" -- "$_uu_wf" >/dev/null 2>&1; then echo "    > moved to the Trash [0]"
+  elif [ -n "$TRASH_CMD" ] && [ -x "$TRASH_CMD" ]; then
+    if "$TRASH_CMD" -- "$_uu_wf" >/dev/null 2>&1; then echo "    > moved to the Trash [0]"
     else echo "    > COULD NOT trash it -- remove '$_uu_wf' by hand"; fi
   else
     echo "    > no trash command -- remove '$_uu_wf' by hand (not deleting it here)"
@@ -4003,10 +3991,10 @@ Try:   su - ${_su_gui:-<the console user>} -c '$US setup${1:+ $1}'"
 
   # An UNSET tool is not "nothing to check" -- it is a capability that will
   # fail at the first file that needs it. Name it rather than skipping it.
-  for _su_n in trash convert pdfinfo qpdf pdftotext; do
-    eval "_su_c=\$c_$_su_n"
+  for _su_n in TRASH CONVERT PDFINFO QPDF PDFTOTEXT; do
+    eval "_su_c=\$${_su_n}_CMD"
     if [ -z "$_su_c" ]; then
-      echo "    > $(printf '%-13s' "$_su_n") NOT SET (c_$_su_n) -- a declared capability that would fail at the first file needing it"
+      echo "    > $(printf '%-13s' "${_su_n}_CMD") NOT SET -- a declared capability that would fail at the first file needing it"
       _su_fail=1
       continue
     fi
@@ -4088,7 +4076,7 @@ rt_stranded_verdict() {
     printf '%s%s/,ocr.in/other.#1.pdf%s/,ocr.out/other.#1.pdf%s%s\n' "$_v/o2" "$T$_v" "$T$_v" "$T" "$_v/filed.pdf"
   } >"$_v/log"
   printf '#!/bin/dash\nshift 2>/dev/null\nrm -rf "$@"\n' >"$_v/trash"; chmod +x "$_v/trash"
-  _o="$( QUEUED_FILE_MOVES_LOG="$_v/log"; c_trash="$_v/trash"
+  _o="$( QUEUED_FILE_MOVES_LOG="$_v/log"; TRASH_CMD="$_v/trash"
          stranded_verdict "$_v/same.#1.pdf" "";   echo "rc=$?"
          [ -e "$_v/same.#1.pdf" ] && echo "DRYRUN-KEPT"
          stranded_verdict "$_v/same.#1.pdf" go;   echo "rc=$?"
@@ -4515,7 +4503,7 @@ t_reset_sandbox() { # $1 = sandbox root
   OCRAPP_MUTEX_DIR="$1/lib/mutex"; OCRAPP_LOCKFILE="$1/lib/lock"
   PARTx_ERRORED_FLAGFILE="$1/lib/f1"; DBG_FLAGFILE="$1/lib/f2"
   FORCE_FLAGFILE="$1/lib/f3"; INTERACTIVE_FLAGFILE="$1/lib/f4"
-  QUEUED_FILE_MOVES_LOG="$1/lib/files-2-move"; c_trash="$1/bin/trash"
+  QUEUED_FILE_MOVES_LOG="$1/lib/files-2-move"; TRASH_CMD="$1/bin/trash"
   S_PATH="$1/pub"; COLLECT_INP_PATH=""; TMP_PRE_INP_PATH="$1/tmp/my-ocr.pre_,ocr.in_TMP-path"
   T_PATH="$1/out"; RESET_RETRY_TO="$1/retry"
 }
@@ -4862,8 +4850,8 @@ rt_stamp_staged_meanwhile() {
   esac
 }
 
-# my-ocr has its own repository: a copy inside ANOTHER one (the /usr/local/src
-# mirror, on a machine without my-ocr's checkout) must not stamp -- the amend
+# my-ocr has its own repository: a copy inside ANOTHER one (a repository that
+# mirrors it, on a machine without my-ocr's checkout) must not stamp -- the amend
 # would rewrite that repository's commit (it happened, 2026-11-19).
 rt_stamp_in_a_mirror() {
   _sr="$T_TMP/stamp-mirror"; rm -rf "$_sr"; mkdir -p -- "$_sr/sub"
@@ -4913,7 +4901,7 @@ t_rt_env() { # the retry's world -- called INSIDE a subshell only
   OCRAPP_PATH="$1/no-such-app.app"; OCRAPP_DOCSTORE_BASE="$1/docstore"
   OCRAPP_STATEFILE="$1/lib/state"; TRASH_DIR="$1/trash"
   COLLECT_INP_PATH="stage"; TMP_PRE_INP_PATH="$1/tmp-stage"
-  my_notify="$1/bin/notify"; STUCK_MARKER_DIR="$1/desk"
+  NOTIFY_CMD="$1/bin/notify"; STUCK_MARKER_DIR="$1/desk"
 }
 
 # Point 4: a stalled chunk is handed over ONCE more, with the machinery put
@@ -5315,7 +5303,7 @@ rt_stale_batch() {
   # overrides out of the rest of the suite
   (
     OCRAPP_DOCSTORE_BASE="$_sb_t/store"; OCRAPP_BUNDLE_ID="com.test.app"
-    c_trash="$_sb_t/bin/trash"; OCRAPP_NAME="no-such-process-xyzzy"
+    TRASH_CMD="$_sb_t/bin/trash"; OCRAPP_NAME="no-such-process-xyzzy"
     _mine="$_sb_t/store/com.test.app12.00/Untitled.FR12.0"
     _mk "$_mine" "$_sb_stage/a.#1.pdf" "$_sb_stage/b.#1.pdf"
     _o="$(ocrapp_clear_stale_batch "$_sb_stage" 2>&1)"
@@ -5337,7 +5325,7 @@ rt_stale_batch() {
     # leftover blocked two consecutive runs while nothing looked wrong.
     _frag="$_sb_t/store/com.test.app12.00/Untitled.FR12.0"
     _mk "$_frag" "$_sb_stage/2026-09-23_1023.11___scan.#1.pdf" \
-        "/" "/Users" "/Users/" "/5K" "/g\\" "/user/Public/,ocr.i" "/2026-09-23_1023.11"
+        "/" "/Users" "/Users/" "/5K" "/g\\" "/alice/Public/,ocr.i" "/2026-09-23_1023.11"
     _o="$(ocrapp_clear_stale_batch "$_sb_stage" 2>&1)"
     if [ ! -d "$_frag" ]; then echo "OK4 $_o"; else echo "BAD4 $_o"; fi
 
@@ -5466,8 +5454,8 @@ rt_concurrency_state() {
   # commit sets it. Whether this build IS that release is what the describe
   # string in '--version' says, so the check here is that the number still
   # names the nearest tag.
-  # the REAL file's directory, as --version itself resolves it: run through the
-  # farm link /usr/local/bin/my-ocr, dirname "$0" is /usr/local/bin -- another repo, with
+  # the REAL file's directory, as --version itself resolves it: run through an
+  # installed link, dirname "$0" is the link's folder -- another repo, with
   # no tags -- and the check compared the tool's answer with a stranger's.
   _vd="$(_self_dir)"
   # ...and only in the tool's OWN repository, proven the way --version proves
@@ -5499,13 +5487,13 @@ rt_concurrency_state() {
     t_ok "version check skipped (not a git checkout)"
   fi
 
-  # A DECLARED input type must actually be usable. c_convert comes from a
-  # per-host config file; where that file did not define it, JPEG/PNG ran ''
-  # and died with 127 while setup still said "preflight OK".
-  if grep -q 'for _cc in /opt/homebrew/bin/convert' "$0"; then
-    t_ok "convert is autodetected when the host config does not define it"
+  # A DECLARED input type must actually be usable: where no convert was
+  # defined, JPEG/PNG ran '' and died with 127 while setup still said
+  # "preflight OK". So it has a default of its own, like every command.
+  if default_config_content | grep -qx 'CONVERT_CMD="/opt/homebrew/bin/convert"'; then
+    t_ok "convert has a default when no config defines it"
   else
-    t_bad "convert is autodetected when the host config does not define it" \
+    t_bad "convert has a default when no config defines it" \
       "JPEG/PNG would fail with 127 on an empty command"
   fi
   if grep -q 'err 152' "$0"; then
@@ -5601,7 +5589,7 @@ _EOMK_
 # earlier, so this check is the only thing standing between a mangled OCR and
 # a lost document.
 rt_verify_result() {
-  if [ -z "$c_pdfinfo" ] || [ ! -x "$c_pdfinfo" ]; then
+  if [ -z "$PDFINFO_CMD" ] || [ ! -x "$PDFINFO_CMD" ]; then
     t_ok "result verification: skipped, no pdfinfo on this host"; return 0
   fi
   _vd="$T_TMP/verify"; mkdir -p "$_vd"
@@ -5659,7 +5647,7 @@ rt_verify_result() {
   # NO TEXT IS NOT A REFUSAL -- it is a finding about the page. This test used
   # to assert the opposite, which is how a photograph scanned on the flatbed
   # was filed under FAILED as though the tool had broken.
-  if [ -n "$c_pdftotext" ] && [ -x "$c_pdftotext" ]; then
+  if [ -n "$PDFTOTEXT_CMD" ] && [ -x "$PDFTOTEXT_CMD" ]; then
     if verify_ocr_result "$_vd/notext.pdf" "$_vd/in3.pdf"; then
       if [ -n "$VERIFY_NOTEXT" ]; then
         t_ok "verify: a NO-text result is ACCEPTED and flagged as 'nothing found'"
@@ -5691,7 +5679,7 @@ rt_verify_result() {
   # quarantined, user told. Any one of the three missing turns a refusal into
   # a silent loss or a stale file the next run trips over.
   _vr="$(awk '/^do_part_2\(\)/,/^\}/' "$0")"
-  if printf '%s' "$_vr" | grep -q 'c_trash" -- "\$ocred_fp"'; then
+  if printf '%s' "$_vr" | grep -q 'TRASH_CMD" -- "\$ocred_fp"'; then
     t_ok "refusal: the bad result is trashed, not left in the out-path"
   else
     t_bad "refusal: the bad result is trashed, not left in the out-path" \
@@ -5711,7 +5699,7 @@ rt_verify_result() {
   # ...and it must run BEFORE anything is trashed, or it protects nothing
   _vc="$(awk '/^do_part_2\(\)/,/^\}/' "$0" \
         | awk '/verify_ocr_result/ { v=NR }
-               /mv\" -- \"\$orig_fp\"|c_trash\" -- \"\$orig_fp/ { if (!t) t=NR }
+               /mv\" -- \"\$orig_fp\"|TRASH_CMD\" -- \"\$orig_fp/ { if (!t) t=NR }
                END { print (v>0 && (t==0 || v<t)) ? "ok" : "bad v=" v " t=" t }')"
   if [ "$_vc" = "ok" ]; then
     t_ok "verify: the check runs before the original is trashed"
@@ -5724,22 +5712,22 @@ rt_verify_result() {
 # Tagging overwrites a document that is in no other danger, so it has to be
 # provably lossless: same pages, still sound, still recognisable afterwards.
 rt_tag_in_place() {
-  if [ -z "$c_qpdf" ] || [ ! -x "$c_qpdf" ] || [ ! -x /usr/bin/python3 ]; then
+  if [ -z "$QPDF_CMD" ] || [ ! -x "$QPDF_CMD" ] || [ ! -x /usr/bin/python3 ]; then
     t_ok "tag in place: skipped, no qpdf/python3 on this host"; return 0
   fi
   _td="$T_TMP/tag"; mkdir -p "$_td"
   t_mkpdf "$_td/doc.pdf" 3 "SomeScanner" ""
 
   if tag_as_ocred "$_td/doc.pdf"; then
-    _tp="$("$c_pdfinfo" "$_td/doc.pdf" 2>/dev/null | awk -F': *' '/^Producer:/{print $2; exit}')"
+    _tp="$("$PDFINFO_CMD" "$_td/doc.pdf" 2>/dev/null | awk -F': *' '/^Producer:/{print $2; exit}')"
     case "$_tp" in
       *"$OCRAPP_PRODUCER_TAG"*) t_ok "tag: the ORIGINAL carries the Producer tag afterwards";;
       *) t_bad "tag: the ORIGINAL carries the Producer tag afterwards" "Producer is '$_tp'";;
     esac
-    _tn="$("$c_pdfinfo" "$_td/doc.pdf" 2>/dev/null | awk '/^Pages:/{print $2; exit}')"
+    _tn="$("$PDFINFO_CMD" "$_td/doc.pdf" 2>/dev/null | awk '/^Pages:/{print $2; exit}')"
     if [ "$_tn" = "3" ]; then t_ok "tag: every page survives (3/3)"
     else t_bad "tag: every page survives (3/3)" "got '$_tn'"; fi
-    "$c_qpdf" --check "$_td/doc.pdf" >/dev/null 2>&1
+    "$QPDF_CMD" --check "$_td/doc.pdf" >/dev/null 2>&1
     case "$?" in
       0|3) t_ok "tag: the tagged file still passes qpdf --check";;
       *)   t_bad "tag: the tagged file still passes qpdf --check" "it does not";;
@@ -5810,63 +5798,109 @@ rt_status_and_setup() {
 }
 
 # --- --test-mail goes the STUCK alert's way, and a failure is not a pass.
-#     Runs a COPY of this file whose my_notify is a stub: no real mail, ever.
+#     Runs with a config whose NOTIFY_CMD is a stub: no real mail, ever -- and
+#     so proves that the alert command is the config's.
 rt_test_mail() {
-  _d="$T_TMP/testmail"; mkdir -p "$_d"; _a="$_d/notify.args"
-  cat >"$_d/my-notify.stub" <<'_EOSTUB_'
+  _d="$T_TMP/testmail"; mkdir -p "$_d"; _a="$_d/notify.args"; _s="$_d/notify.stub"
+  cat >"$_s" <<'_EOSTUB_'
 #!/bin/dash
 _d="$(dirname "$0")"
 printf '%s\n' "$@" --- >>"$_d/notify.args"
 exit "$(cat "$_d/notify.rc" 2>/dev/null || echo 0)"
 _EOSTUB_
-  chmod +x "$_d/my-notify.stub"
-  sed -e "s|^  my_notify=.*|  my_notify=\"$_d/my-notify.stub\"|" "$0" >"$_d/my-ocr"
-  chmod +x "$_d/my-ocr"
-  if ! grep -q "^  my_notify=\"$_d/my-notify.stub\"" "$_d/my-ocr"; then
-    t_bad "test-mail: stub my-notify wired in" "my_notify line not found -- refusing to risk a real mail"
-    return 0
-  fi
+  chmod +x "$_s"
+  printf 'NOTIFY_CMD="%s"\n' "$_s" >"$_d/stub.conf"
 
-  # sent: ONE my-notify call, notification + mail; no file argument is touched
-  _o="$("$_d/my-ocr" --test-mail /nonexistent/not-a-file 2>&1 </dev/null)"; _r=$?
+  # sent: ONE call of the alert command, notification + mail; no file argument is touched
+  _o="$(MY_OCR_CONFIG="$_d/stub.conf" "$0" --test-mail /nonexistent/not-a-file 2>&1 </dev/null)"; _r=$?
   case "$_r|$_o" in
-    "0|"*"test mail sent to the my-notify default recipient [my-notify rc 0]"*)
-      t_ok "test-mail: sent, and says so [rc 0]";;
-    *) t_bad "test-mail: sent, and says so [rc 0]" "rc=$_r: $(printf '%s' "$_o" | tail -n 1)";;
+    "0|"*"test mail sent to $_s's default recipient [$_s rc 0]"*)
+      t_ok "test-mail: sent through the config's NOTIFY_CMD, and says so [rc 0]";;
+    *) t_bad "test-mail: sent through the config's NOTIFY_CMD, and says so [rc 0]" "rc=$_r: $(printf '%s' "$_o" | tail -n 1)";;
   esac
   _calls="$(grep -c '^---$' "$_a" 2>/dev/null)"
   _args="$(tr '\n' '|' <"$_a" 2>/dev/null)"
-  # the copy is named my-ocr, so that is the name in its subject
   case "$_calls|$_args" in
-    "1|--|my-ocr test mail|"*"|--mail|my-ocr test mail|"*)
-      t_ok "test-mail: one my-notify call, the same '-- ... --mail ...' as STUCK";;
-    *) t_bad "test-mail: one my-notify call, the same '-- ... --mail ...' as STUCK" "calls=$_calls args=$_args";;
+    "1|--|$US test mail|"*"|--mail|$US test mail|"*)
+      t_ok "test-mail: one call, the same '-- ... --mail ...' as STUCK";;
+    *) t_bad "test-mail: one call, the same '-- ... --mail ...' as STUCK" "calls=$_calls args=$_args";;
   esac
   if grep -q '^Host:  ' "$_a" && grep -q '^User:  ' "$_a" && grep -q '^Time:  ' "$_a" \
-     && grep -q '^Config:  ' "$_a"; then
-    t_ok "test-mail: the body names host, user, time and the config"
+     && grep -qx "Config:  $_d/stub.conf" "$_a"; then
+    t_ok "test-mail: the body names host, user, time and the config in use"
   else
-    t_bad "test-mail: the body names host, user, time and the config" "$_args"
+    t_bad "test-mail: the body names host, user, time and the config in use" "$_args"
   fi
 
-  # my-notify fails: non-zero, and its rc is shown
+  # the alert command fails: non-zero, and its rc is shown
   rm -f "$_a"; echo 3 >"$_d/notify.rc"
-  _o="$("$_d/my-ocr" --test-mail 2>&1 </dev/null)"; _r=$?
+  _o="$(MY_OCR_CONFIG="$_d/stub.conf" "$0" --test-mail 2>&1 </dev/null)"; _r=$?
   rm -f "$_d/notify.rc"
   case "$_r|$_o" in
-    0\|*) t_bad "test-mail: a failing my-notify fails the test, with its rc" "rc=0";;
-    *"ERROR 155"*"[my-notify rc 3]"*) t_ok "test-mail: a failing my-notify fails the test, with its rc";;
-    *) t_bad "test-mail: a failing my-notify fails the test, with its rc" "$(printf '%s' "$_o" | tail -n 1)";;
+    0\|*) t_bad "test-mail: a failing alert command fails the test, with its rc" "rc=0";;
+    *"ERROR 155"*"[$_s rc 3]"*) t_ok "test-mail: a failing alert command fails the test, with its rc";;
+    *) t_bad "test-mail: a failing alert command fails the test, with its rc" "$(printf '%s' "$_o" | tail -n 1)";;
   esac
 
-  # no my-notify at all: a failure, not a silent pass
-  sed -e "s|^  my_notify=.*|  my_notify=\"$_d/absent\"|" "$0" >"$_d/my-ocr.nonotify"
-  _o="$(dash "$_d/my-ocr.nonotify" --test-mail 2>&1 </dev/null)"; _r=$?
+  # no alert command at all: a failure, not a silent pass
+  printf 'NOTIFY_CMD="%s"\n' "$_d/absent" >"$_d/absent.conf"
+  _o="$(MY_OCR_CONFIG="$_d/absent.conf" "$0" --test-mail 2>&1 </dev/null)"; _r=$?
   case "$_r|$_o" in
-    0\|*) t_bad "test-mail: a missing my-notify fails" "rc=0";;
-    *"ERROR 154"*) t_ok "test-mail: a missing my-notify fails (err 154)";;
-    *) t_bad "test-mail: a missing my-notify fails" "$(printf '%s' "$_o" | tail -n 1)";;
+    0\|*) t_bad "test-mail: a missing alert command fails" "rc=0";;
+    *"ERROR 154"*"NOTIFY_CMD='$_d/absent'"*) t_ok "test-mail: a missing alert command fails (err 154), naming NOTIFY_CMD";;
+    *) t_bad "test-mail: a missing alert command fails" "$(printf '%s' "$_o" | tail -n 1)";;
   esac
+}
+
+# The values one site has -- its group, where it installs this script, its
+# alert and trash commands -- are settings with neutral defaults; none is in
+# the code. The one site path the code names is SITE_CONF.
+rt_site_values_from_config() {
+  _sv_d="$T_TMP/sitevalues"; mkdir -p "$_sv_d"
+  "$0" --create-config >"$_sv_d/default" 2>&1
+  _sv_miss=""
+  for _sv_l in 'STATE_GROUP=""' 'NOTIFY_CMD="my-notify"' 'TRASH_CMD="/usr/bin/trash"' \
+               'WORKFLOW_MY_OCR="/usr/local/bin/my-ocr-finereader"'; do
+    grep -qxF "$_sv_l" "$_sv_d/default" || _sv_miss="$_sv_miss [$_sv_l]"
+  done
+  if [ -z "$_sv_miss" ]; then t_ok "site values: group, alert, trash and install path are settings with neutral defaults"
+  else t_bad "site values: group, alert, trash and install path are settings with neutral defaults" "not in --create-config:$_sv_miss"; fi
+
+  # the group: none by default, the config's when set -- and a group that
+  # cannot be given is an error naming the setting, not a silent skip
+  ( STATE_GROUP=""; touch "$_sv_d/plain" ) >/dev/null 2>&1; _sv_r=$?
+  if [ "$_sv_r" = 0 ] && [ -f "$_sv_d/plain" ]; then t_ok "site values: STATE_GROUP \"\" creates the file and names no group [$_sv_r]"
+  else t_bad "site values: STATE_GROUP \"\" creates the file and names no group" "rc=$_sv_r"; fi
+  _sv_g="$(/usr/bin/id -gn)"
+  ( STATE_GROUP="$_sv_g"; touch "$_sv_d/grouped" ) >/dev/null 2>&1; _sv_r=$?
+  if [ "$_sv_r" = 0 ] && [ -f "$_sv_d/grouped" ]; then t_ok "site values: STATE_GROUP '$_sv_g' (the user's own) is given [$_sv_r]"
+  else t_bad "site values: STATE_GROUP '$_sv_g' (the user's own) is given" "rc=$_sv_r"; fi
+  _sv_o="$( ( WHAT=""; STATE_GROUP="no-such-group-$$"; touch "$_sv_d/refused" ) 2>&1 )"; _sv_r=$?
+  case "$_sv_r|$_sv_o" in
+    0\|*) t_bad "site values: a STATE_GROUP that cannot be given is an error" "rc=0";;
+    *"ERROR 068"*"no-such-group-$$"*"(STATE_GROUP)"*) t_ok "site values: a STATE_GROUP that cannot be given is err 068, naming the setting";;
+    *) t_bad "site values: a STATE_GROUP that cannot be given is an error" "rc=$_sv_r: $(printf '%s' "$_sv_o" | tail -n 1)";;
+  esac
+
+  # the install path: the workflow setup WRITES (into a sandbox) calls the
+  # setting's path in both of its shell steps
+  _sv_w="$_sv_d/wf"; mkdir -p "$_sv_w"
+  ( t_wf_set "$_sv_w" 0 2 1; WORKFLOW_MY_OCR="$_sv_d/bin/ocr-here"; setup_write_workflow ) >"$_sv_d/wf.out" 2>&1
+  _sv_p="$_sv_w/$WORKFLOW_NAME/Contents/document.wflow"
+  if grep -qF "|$_sv_d/bin/ocr-here --part-1" "$_sv_p" 2>/dev/null \
+     && grep -qF "|$_sv_d/bin/ocr-here --part-2" "$_sv_p" 2>/dev/null; then
+    t_ok "site values: the workflow setup writes calls WORKFLOW_MY_OCR, in both steps"
+  else
+    t_bad "site values: the workflow setup writes calls WORKFLOW_MY_OCR, in both steps" \
+          "$(grep -e '--part-' "$_sv_p" 2>&1 | head -n 2) // $(tail -n 1 "$_sv_d/wf.out")"
+  fi
+
+  # and the code itself: no site tree, group or account. The pattern is built
+  # from pieces, so that this test's own lines do not match it.
+  _sv_p="/si""te|site-gr""oup|/site/ho""me"
+  _sv_o="$(grep -n -E "$_sv_p" "$0" | grep -v '^[0-9]*:SITE_CONF="[^"]*"$')"
+  if [ -z "$_sv_o" ]; then t_ok "site values: the code names none -- only SITE_CONF's path"
+  else t_bad "site values: the code names none -- only SITE_CONF's path" "$(printf '%s' "$_sv_o" | head -n 3)"; fi
 }
 
 # A REFUSAL is not a FAILURE. One refused page used to report the whole run as
@@ -6021,6 +6055,7 @@ do_run_tests() {
     _rt stranded_not_failed && rt_stranded_not_failed
     _rt status_and_setup && rt_status_and_setup
     _rt test_mail && rt_test_mail
+    _rt site_values_from_config && rt_site_values_from_config
     _rt window_restore && rt_window_restore
     _rt stale_batch && rt_stale_batch
     _rt ocrapp_quit && rt_ocrapp_quit
@@ -6175,7 +6210,7 @@ fi
 [ ! -t 0 ] && t=yes || t=no; [ $DBG ] && echo "$$|DBG: WHAT='$WHAT', STDIN ? = '$t'."
 
 schedule_for_cleanup "$PROVIDED_FILES_FILELIST"
-touch "$PROVIDED_FILES_FILELIST" || err 005 "Failed '$PROVIDED_FILES_FILELIST' (PROVIDED_FILES_FILELIST: touch, chmod :staff, chown g-w,o-rwx)"
+touch "$PROVIDED_FILES_FILELIST" || err 005 "Failed '$PROVIDED_FILES_FILELIST' (PROVIDED_FILES_FILELIST: touch, group STATE_GROUP '$STATE_GROUP', chmod g+w,o-rwx)"
 
 mode="all";
 PROVIDED_FILES_CNT=0;
@@ -6238,7 +6273,7 @@ esac
 
 #[ -d "$TMP_PRE_INP_PATH" ] && err 170 "TMP_PATH '$TMP_PRE_INP_PATH' (TMP_PRE_INP_PATH) already exists. Should not be." # why not.. ? ;)
 mkdir -p "$TMP_PRE_INP_PATH" || err 169 "FAILED [$?] creating TMP_PRE_INP_PATH '$TMP_PRE_INP_PATH' (mkdir -p). Should not be."
-TMP_PRE_INP_PATH_REALPATH=$("$c_realpath" "$TMP_PRE_INP_PATH") || err 109
+TMP_PRE_INP_PATH_REALPATH=$("$REALPATH_CMD" "$TMP_PRE_INP_PATH") || err 109
 COLLECT_INP_PATH="${TMP_PRE_INP_PATH_REALPATH##*/}"
 [ -z "$COLLECT_INP_PATH" ] && err 110 "TMP_PRE_INP_PATH='$TMP_PRE_INP_PATH' --> realpath=='$TMP_PRE_INP_PATH_REALPATH', last_part_of_realpath='$lCOLLECT_INP_PATH'. Should not be."
 
@@ -6251,12 +6286,12 @@ COLLECT_INP_PATH="${TMP_PRE_INP_PATH_REALPATH##*/}"
 for i in 0 1 2 3 4 5 6 7 8 15; do trap "cleanup \"TRAP\" $i;" $i; done;
 
 if [ -n "$LOG" ]; then
-  touch "$LOG" || err 043 "Failed '$LOG' (LOG: touch, chmod :staff, chown g-w,o-rwx)"
+  touch "$LOG" || err 043 "Failed '$LOG' (LOG: touch, group STATE_GROUP '$STATE_GROUP', chmod g+w,o-rwx)"
 
   # reset AUTOMATOR_LOG when called with 'part-1'
   if [ -s "$AUTOMATOR_LOG" -a "$WHAT" = "part-1" ]; then # -s instead of -e to allow creation of empty AUTOMATOR_LOG in do_trigger_ocr() !
     mv "$AUTOMATOR_LOG" "${AUTOMATOR_LOG}.bkp" || err 052 "Failed creating backup of last AUTOMATOR_LOG '$AUTOMATOR_LOG'"
-    touch "$AUTOMATOR_LOG" || err 050 "Failed '$AUTOMATOR_LOG' (LOG: touch, chmod :staff, chown g-w,o-rwx)"
+    touch "$AUTOMATOR_LOG" || err 050 "Failed '$AUTOMATOR_LOG' (LOG: touch, group STATE_GROUP '$STATE_GROUP', chmod g+w,o-rwx)"
   fi
 
   # redirect_stdout_stderr():
