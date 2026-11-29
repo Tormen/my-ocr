@@ -125,6 +125,7 @@ There but unreadable is an error, never the fallback.
 | `STATE_DIR` | `$DATA_BASE_DIR/$USER/my-ocr` | the mutex and each run's work folder |
 | `LOGFILE` / `LOG` | `$LOG_BASE_DIR/$USER/my-ocr.log` / `""` | the record of a run; `-l` keeps one for that run |
 | `STUCK_MARKER_DIR` | `$HOME/Desktop` | where the STUCK marker lands |
+| `NOTIFY_CMD` | `my-notify` | the command an alert leaves through: a name on the `PATH`, or a path |
 
 Recognition languages and the auto-corrections are DEVONthink's own settings
 (Settings > OCR); `status` shows them.

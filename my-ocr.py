@@ -80,7 +80,6 @@ class Outside:
     # 'with timeout' fires first and says so; the kill is for a DEVONthink that
     # no longer answers at all.
     osa_grace: int = 30
-    my_notify: str = "/usr/local/bin/my-notify"
     trash_dir: Path = Path.home() / ".Trash"
     # the site's values for every tool (read_site); none = the neutral ones
     site_conf: Path = Path("/LINKS/default/site.conf")
@@ -205,6 +204,11 @@ LOG=""
 
 ## where a STUCK alert also leaves a file, so it is still there tomorrow
 STUCK_MARKER_DIR="$HOME/Desktop"
+
+## the command an alert leaves through: a name found on the PATH, or a path.
+## Called as  <it> -- <subject> <text>  for a notification, and with
+## --mail <subject> <body>  behind those for a mail too
+NOTIFY_CMD="my-notify"
 '''
 
 Reveal = Literal["auto", "always", "never"]
@@ -224,6 +228,7 @@ class Settings:
     logfile: Path
     log: bool
     stuck_marker_dir: Path
+    notify_cmd: str
 
     def __post_init__(self) -> None:
         assert self.ocr_timeout > 0 and self.mutex_timeout >= 0, "checked where the config is read"
@@ -397,7 +402,8 @@ def load_settings(override: Optional[str]) -> Settings:
         state_dir=Path(names["STATE_DIR"]),
         logfile=Path(names["LOGFILE"]),
         log=log == "1",
-        stuck_marker_dir=Path(names["STUCK_MARKER_DIR"]))
+        stuck_marker_dir=Path(names["STUCK_MARKER_DIR"]),
+        notify_cmd=names["NOTIFY_CMD"])
 
 
 # --- 2. the PDF tools ------------------------------------------------------
@@ -747,21 +753,21 @@ def dt_running() -> str:
 
 # --- 4. alerts -------------------------------------------------------------
 
-def send_alert(subject: str, text: str, body: str) -> int:
+def send_alert(cmd: str, subject: str, text: str, body: str) -> int:
     """The one way an alert leaves my-ocr -- --test-mail goes through it too,
-    so a passing test says something about the real ones. One my-notify call
-    is a notification AND a mail."""
+    so a passing test says something about the real ones. One call of `cmd`
+    (the config's NOTIFY_CMD) is a notification AND a mail."""
     try:
-        return subprocess.run([EXT.my_notify, "--", subject, text, "--mail", subject, body], timeout=120).returncode
+        return subprocess.run([cmd, "--", subject, text, "--mail", subject, body], timeout=120).returncode
     except (OSError, subprocess.TimeoutExpired) as e:
-        OUT.warn(f"my-notify could not be run: {e}")
+        OUT.warn(f"{cmd} could not be run (NOTIFY_CMD): {e}")
         return 1
 
 
-def notify(subject: str, text: str) -> None:
+def notify(cmd: str, subject: str, text: str) -> None:
     """A notification only -- for what the person at the machine should see."""
     with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-        subprocess.run([EXT.my_notify, "--", subject, text], timeout=60,
+        subprocess.run([cmd, "--", subject, text], timeout=60,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -777,8 +783,8 @@ class Incident:
 
     def stuck(self, subject: str, text: str) -> None:
         OUT.msg(f" >>> !!! {text}")
-        if send_alert(subject, text, text) != 0:
-            OUT.warn("my-notify failed -- the alert may not have gone out")
+        if send_alert(self.s.notify_cmd, subject, text, text) != 0:
+            OUT.warn(f"{self.s.notify_cmd} failed -- the alert may not have gone out")
         stamp = datetime.datetime.now().strftime("%H:%M:%S")
         try:
             if self.marker is None:
@@ -797,8 +803,8 @@ class Incident:
         moved = trash(self.marker)
         text = f"RESOLVED: {how} [marker {'moved to the Trash' if moved else 'NOT moved: ' + str(self.marker)}]"
         OUT.msg(f" >>> {text}")
-        if send_alert(f"{SCRIPT_NAME} RESOLVED", text, text) != 0:
-            OUT.warn("my-notify failed -- the RESOLVED mail may not have gone out")
+        if send_alert(self.s.notify_cmd, f"{SCRIPT_NAME} RESOLVED", text, text) != 0:
+            OUT.warn(f"{self.s.notify_cmd} failed -- the RESOLVED mail may not have gone out")
         self.marker = None
 
 
@@ -965,7 +971,7 @@ def ocr_one(run: Run, original: Path, kind: str, pages_in: Optional[int]) -> Don
     if not v.usable:
         trashed = trash(result, spoil)
         where = quarantine(run.s, original)
-        notify(f"[{SCRIPT_NAME}] OCR REFUSED: {original.name}",
+        notify(run.s.notify_cmd, f"[{SCRIPT_NAME}] OCR REFUSED: {original.name}",
                f"{v.why}. The original was NOT replaced -- {where}. Look at it; it probably needs scanning again.")
         return Done("refused", original, f"{v.why} -- the original was NOT replaced, {where}; "
                                          f"the result {'went to the Trash' if trashed else 'stays in ' + str(result)}")
@@ -1332,8 +1338,8 @@ def build_id() -> str:
 def version_line() -> str:
     """The exact bytes (build id) and, in a checkout of my-ocr's OWN repository,
     git's describe string -- a copy in a foreign repo must not read that one's
-    tags as its releases. The link is followed first: /usr/local/bin/my-ocr points
-    into another repo."""
+    tags as its releases. The link is followed first: an installed link may
+    point into another repo."""
     me = Path(os.path.realpath(__file__))
     desc = SCRIPT_COMMIT
 
@@ -1357,10 +1363,10 @@ def cmd_test_mail(s: Settings) -> int:
             f"Host:    {socket.gethostname().split('.')[0]}\nUser:    {getpass.getuser()}\n"
             f"Time:    {datetime.datetime.now().astimezone():%Y-%m-%d %H:%M:%S %Z}\n"
             f"Config:  {s.files[0] if s.files else 'none (built-in defaults)'}\nVersion: {version_line()}")
-    rc = send_alert(f"{SCRIPT_NAME} test mail", "test alert -- a test mail went out too", body)
+    rc = send_alert(s.notify_cmd, f"{SCRIPT_NAME} test mail", "test alert -- a test mail went out too", body)
     if rc != 0:
-        err("00026", f"test mail NOT sent to the my-notify default recipient [my-notify rc {rc}]")
-    OUT.result(f" >>> test mail sent to the my-notify default recipient [my-notify rc {rc}]")
+        err("00026", f"test mail NOT sent to {s.notify_cmd}'s default recipient [{s.notify_cmd} rc {rc}]")
+    OUT.result(f" >>> test mail sent to {s.notify_cmd}'s default recipient [{s.notify_cmd} rc {rc}]")
     return 0
 
 
@@ -2176,6 +2182,19 @@ def t_test_mail(t: T) -> None:
     t.check(rc == 1 and "NOT sent" in errs and "rc 3" in errs, f"a failed send is an error: {errs}")
 
 
+def t_notify_cmd_is_the_configs(t: T) -> None:
+    """The alert command is the config's NOTIFY_CMD -- no path of one site in the code."""
+    empty = t.dir / "empty.conf"
+    empty.write_text("", encoding="utf-8")
+    t.check(load_settings(str(empty)).notify_cmd == "my-notify", "the default: the bare name, found on the PATH")
+    other = t.dir / "other-notify"
+    other.write_text(f'#!/bin/sh\necho "$# arguments" >> "{t.dir}/other.calls"\n', encoding="utf-8")
+    other.chmod(0o755)
+    rc, out, _ = t.run(["--config", str(t.config(f'NOTIFY_CMD="{other}"\n')), "--test-mail"])
+    t.check(rc == 0 and t.calls("other") == ["6 arguments"] and t.calls("notify") == [] and f"[{other} rc 0]" in out,
+            f"--test-mail goes through NOTIFY_CMD, and names it: {out} {t.calls('other')} {t.calls('notify')}")
+
+
 def t_version(t: T) -> None:
     rc, out, _ = t.run(["--version"])
     t.check(rc == 0 and out.startswith(f"{SCRIPT_NAME} {SCRIPT_VERSION} (") and f"build {build_id()})" in out, out)
@@ -2251,7 +2270,7 @@ TESTS: Final[List[Callable[[T], None]]] = [
     t_timeout_retry_resolves, t_timeout_twice_stops, t_original_never_absent, t_skips, t_stdin_only_when_no_names,
     t_mutex, t_status, t_reset_two_phase, t_config_read_never_run, t_create_config,
     t_site_conf_gives_the_bases_and_the_search, t_output_layers, t_ctrl_c,
-    t_bug_trace, t_test_mail, t_version, t_help_claims, t_python39_grammar, t_applescript_words, t_waits_for_inbox, t_sweep_reads_children_once,
+    t_bug_trace, t_test_mail, t_notify_cmd_is_the_configs, t_version, t_help_claims, t_python39_grammar, t_applescript_words, t_waits_for_inbox, t_sweep_reads_children_once,
     t_err_codes_unique,
 ]
 
@@ -2259,8 +2278,7 @@ TESTS: Final[List[Callable[[T], None]]] = [
 def use_test_seams(folder: str) -> None:
     """Point every outside thing at the test's own stand-ins."""
     d = Path(folder)
-    EXT.dt_app, EXT.osascript, EXT.my_notify, EXT.trash_dir, EXT.osa_grace = \
-        d / "app", str(d / "osascript"), str(d / "my-notify"), d / "Trash", 1
+    EXT.dt_app, EXT.osascript, EXT.trash_dir, EXT.osa_grace = d / "app", str(d / "osascript"), d / "Trash", 1
     EXT.dt_ocr_helper = d / "helper"
     EXT.site_conf = d / "site.conf"     # absent unless a test writes it
 
@@ -2274,12 +2292,14 @@ def run_tests(name_filter: str) -> int:
     chosen = [f for f in TESTS if name_filter in f.__name__]
     print(f"1..{len(chosen)}", flush=True)
     saved = dataclasses.replace(EXT)
-    bad, home = 0, Path.cwd()
+    bad, home, path = 0, Path.cwd(), os.environ.get("PATH", os.defpath)
     for k, test in enumerate(chosen, 1):
         with tempfile.TemporaryDirectory(prefix="my-ocr-tests.") as d:
             t = T(Path(d).resolve())
             os.chdir(t.dir)
             os.environ["MY_OCR_T_DIR"] = str(t.dir)
+            # NOTIFY_CMD's default is a bare name: the test's stub is the first one found
+            os.environ["PATH"] = f"{t.dir}{os.pathsep}{path}"
             use_test_seams(str(t.dir))
             try:
                 test(t)
@@ -2288,6 +2308,7 @@ def run_tests(name_filter: str) -> int:
                 t.bad.extend(traceback.format_exc().splitlines())
             finally:
                 os.chdir(home)
+                os.environ["PATH"] = path
                 OUT.__init__()
                 for f in dataclasses.fields(EXT):
                     setattr(EXT, f.name, getattr(saved, f.name))
