@@ -4572,6 +4572,9 @@ t_reset_sandbox() { # $1 = sandbox root
   PARTx_ERRORED_FLAGFILE="$1/lib/f1"; DBG_FLAGFILE="$1/lib/f2"
   FORCE_FLAGFILE="$1/lib/f3"; INTERACTIVE_FLAGFILE="$1/lib/f4"
   QUEUED_FILE_MOVES_LOG="$1/lib/files-2-move"; TRASH_CMD="$1/bin/trash"
+  # read at startup from the REAL user: left live, status counts and reset
+  # removes the files of the machine's own gone runs
+  STATE_DIR="$1/lib/state"; LOG_DIR="$1/log"
   S_PATH="$1/pub"; COLLECT_INP_PATH=""; TMP_PRE_INP_PATH="$1/tmp/my-ocr.pre_,ocr.in_TMP-path"
   T_PATH="$1/out"; RESET_RETRY_TO="$1/retry"
 }
@@ -4592,7 +4595,10 @@ rt_reset_stable() {
          "$_rz/out/doc.#1.pdf" "$_rz/filed/doc.pdf" >"$_rz/lib/files-2-move"
   # every path reset touches, pointed into the sandbox -- called INSIDE the
   # subshell below, which is what keeps the overrides out of the rest of the suite
+  # $_rz/live stands for the machine's own folders, with a gone run's file in it
+  mkdir -p "$_rz/live"; : >"$_rz/live/99999990.CLEANUP-FILELIST.log.part-1"
   (
+    STATE_DIR="$_rz/live"; LOG_DIR="$_rz/live"
     t_reset_sandbox "$_rz"
     _i1="$(ls -di "$_rz/pub/my-ocr.pre_,ocr.in_TMP-path" 2>/dev/null)"
     do_reset >"$_rz/r1" 2>&1
@@ -4617,6 +4623,7 @@ rt_reset_stable() {
     # and self_heal, which runs at every trigger-OCR, with the same empty name
     self_heal >/dev/null 2>&1
     [ -d "$_rz/pub" ] && echo WATCHED-KEPT-BY-SELF-HEAL
+    [ -e "$_rz/live/99999990.CLEANUP-FILELIST.log.part-1" ] && echo LIVE-KEPT
   ) >"$_rz/out.txt" 2>&1
   _rz_o="$(cat "$_rz/out.txt")"
   case "$_rz_o" in
@@ -4641,6 +4648,11 @@ rt_reset_stable() {
   case "$_rz_o" in
     *WATCHED-KEPT-BY-SELF-HEAL*) t_ok "self_heal: the WATCHED folder itself is never removed";;
     *) t_bad "self_heal: the WATCHED folder itself is never removed" "the watched folder is gone";;
+  esac
+  case "$_rz_o" in
+    *LIVE-KEPT*) t_ok "reset go, self_heal: the machine's own state and log folders are not the suite's to clean";;
+    *) t_bad "reset go, self_heal: the machine's own state and log folders are not the suite's to clean" \
+             "$(grep -i 'removed' "$_rz/r2" "$_rz/r5")";;
   esac
   case "$_rz_o" in
     *EMPTY-DRY-UNTOUCHED*) t_ok "reset: a DRY run reports an EMPTY staging dir without touching it (same inode)";;
@@ -5164,8 +5176,12 @@ rt_stall_retry() {
 # raw value -- and does not call an EMPTY staging folder debris: every part
 # creates one, and it is harmless.
 rt_status_health() {
-  _sh="$T_TMP/health"; rm -rf "$_sh"; mkdir -p "$_sh/lib" "$_sh/pub" "$_sh/tmp-stage" "$_sh/docstore"
-  _sh_o="$( t_reset_sandbox "$_sh"; t_rt_env "$_sh"; do_status "" 2>&1 | grep '^HEALTH' )"
+  _sh="$T_TMP/health"; rm -rf "$_sh"; mkdir -p "$_sh/lib" "$_sh/pub" "$_sh/tmp-stage" "$_sh/docstore" "$_sh/live"
+  # the machine's own folders hold files of its gone runs (mac2, 2026-11-30:
+  # 'stale files 4'); pids above macOS's 99998 are never alive
+  for _sh_f in 99999990.filelist 99999991.encrypted-pdfs.filelist 99999992.CLEANUP-FILELIST.log.part-1 99999993.CLEANUP-FILELIST.log.part-2; do
+    : >"$_sh/live/$_sh_f"; done
+  _sh_o="$( STATE_DIR="$_sh/live"; LOG_DIR="$_sh/live"; t_reset_sandbox "$_sh"; t_rt_env "$_sh"; do_status "" 2>&1 | grep '^HEALTH' )"
   case "$_sh_o" in
     "HEALTH    ok   ["*"staging none"*) t_ok "health: a clean world, and an EMPTY staging folder, read ok";;
     *) t_bad "health: a clean world, and an EMPTY staging folder, read ok" "$_sh_o";;
