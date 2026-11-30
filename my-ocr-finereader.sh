@@ -73,11 +73,19 @@ read_site() {
 }
 read_site
 
+# Its files, in three folders of its own that state_dirs() makes before the
+# first one is written: the user's (each run's lists, the mutex), the ones every
+# user's run shares (the queue, FineReader's pids, the flags trigger-OCR hands
+# part-1/part-2), and its logs.
+STATE_DIR="$DATA_BASE_DIR/$WHOAMI/${US%.*}"
+SHARED_STATE_DIR="$DATA_BASE_DIR/${US%.*}"
+LOG_DIR="$LOG_BASE_DIR/$WHOAMI/${US%.*}"
+
 #LOG=""
-LOG="$LOG_BASE_DIR/${WHOAMI}/${US%.*}.log" # == LOGFILE
-AUTOMATOR_LOG="$LOG_BASE_DIR/${WHOAMI}/${US%.*}.AUTOMATOR.log"
-STDOUT_FIFO="$LOG_BASE_DIR/${WHOAMI}/${US%.*}.stdout.fifo"
-DBG_GOTTEN_FILES_FILELIST="$LOG_BASE_DIR/${WHOAMI}/${US%.*}.DBG_got-files-list." # $WHAT will be appended
+LOG="$LOG_DIR/run.log" # == LOGFILE
+AUTOMATOR_LOG="$LOG_DIR/AUTOMATOR.log"
+STDOUT_FIFO="$LOG_DIR/stdout.fifo"
+DBG_GOTTEN_FILES_FILELIST="$LOG_DIR/DBG_got-files-list." # $WHAT will be appended
 DBG=""
 VRB=""
 #DBG=1
@@ -120,8 +128,7 @@ FILELIST_CNT=0; # number of files in the FILELIST
   # queues on the mutex while the other runs -- and a SHARED name meant the
   # holder's cleanup() deleted the waiter's input list. The waiter then woke up
   # with no files and died in realpath "" (ERROR 059).
-  PROVIDED_FILES_FILELIST="$DATA_BASE_DIR/${WHOAMI}/${US%.*}.$$.filelist"
-  #AUTOMATOR_FILELIST="$DATA_BASE_DIR/${US%.*}.automator-filelist" <<< will be created by the AUTOMATOR script and then passed to --part-1/--part-2 via --file!
+  PROVIDED_FILES_FILELIST="$STATE_DIR/$$.filelist"
 
   TMP_PRE_INP_PATH="/tmp/my-ocr.pre_,ocr.in_TMP-path" # == TMP_PATH, we first collect all files in, before moving this DIR into INP_PATH
   # ^^ COLLECT_INP_PATH will be set to last_part_of_path of TMP_PRE_INP_PATH
@@ -132,7 +139,7 @@ FILELIST_CNT=0; # number of files in the FILELIST
   WRONG_FILETYPE_CNT=0;
   IGNORED_CNT=0;
   ENCRYPTED_CNT=0;
-  ENCRYPTED_PDFS_FILELIST="$DATA_BASE_DIR/${WHOAMI}/${US%.*}.$$.encrypted-pdfs.filelist"  # per-invocation, see PROVIDED_FILES_FILELIST
+  ENCRYPTED_PDFS_FILELIST="$STATE_DIR/$$.encrypted-pdfs.filelist"  # per-invocation, see PROVIDED_FILES_FILELIST
 
   ERR_CODE="" # will be set by function_err()
 
@@ -141,24 +148,24 @@ FILELIST_CNT=0; # number of files in the FILELIST
 
   IGNORE_PARTx_ERROR="" # 1 = ignore ERRORs occured in part-1/part-2, but keep going! -- this is helpful to debug
 
-  # FLAGFILES ARE *NOT* flagged with ${WHOAMI} - to be cross user active!:
+  # The flag files lie in SHARED_STATE_DIR, not the user's: they are cross-user.
 
-  OCRAPP_LOCKFILE="$DATA_BASE_DIR/${WHOAMI}/${US%.*}.$OCRAPP_NAME.lock" # == LOGFILE
+  OCRAPP_LOCKFILE="$STATE_DIR/$OCRAPP_NAME.lock" # == LOGFILE
   WE_CREATED_OCRAPP_LOCKFILE="" # <<< used by cleanup()
   # A SEPARATE, atomic mutex. OCRAPP_LOCKFILE cannot serve as one: it is also
   # the 'placing-files' barrier AND the data file that part-1 fills and part-2
   # rewrites. mkdir is the POSIX test-and-set; "[ -e ] && touch" is a race.
-  OCRAPP_MUTEX_DIR="$DATA_BASE_DIR/${WHOAMI}/${US%.*}.$OCRAPP_NAME.mutex"
+  OCRAPP_MUTEX_DIR="$STATE_DIR/$OCRAPP_NAME.mutex"
   WE_HOLD_OCRAPP_MUTEX=""    # <<< used by cleanup()
-  PARTx_ERRORED_FLAGFILE="$DATA_BASE_DIR/${US%.*}.PARTx-ERRORED.flagfile" # used by do_trigger_ocr_mode() to see if the partx errored out and we have to abort!
-  DBG_FLAGFILE="$DATA_BASE_DIR/${US%.*}.DBG.flagfile" # will be set, if called with --debug / -D in trigger-OCR do_trigger_ocr mode!
-  FORCE_FLAGFILE="$DATA_BASE_DIR/${US%.*}.FORCE.flagfile" # will be set, if called with --force / -f in trigger-OCR do_trigger_ocr mode!
+  PARTx_ERRORED_FLAGFILE="$SHARED_STATE_DIR/PARTx-ERRORED.flagfile" # used by do_trigger_ocr_mode() to see if the partx errored out and we have to abort!
+  DBG_FLAGFILE="$SHARED_STATE_DIR/DBG.flagfile" # will be set, if called with --debug / -D in trigger-OCR do_trigger_ocr mode!
+  FORCE_FLAGFILE="$SHARED_STATE_DIR/FORCE.flagfile" # will be set, if called with --force / -f in trigger-OCR do_trigger_ocr mode!
   # Set when trigger-OCR was run from a terminal. part-1/part-2 are launched by
   # AUTOMATOR and so NEVER have a tty of their own -- they cannot tell an
   # interactive run from a Folder Action, so trigger-OCR has to tell them.
-  INTERACTIVE_FLAGFILE="$DATA_BASE_DIR/${US%.*}.INTERACTIVE.flagfile"
+  INTERACTIVE_FLAGFILE="$SHARED_STATE_DIR/INTERACTIVE.flagfile"
 
-  OCRAPP_STATEFILE="$DATA_BASE_DIR/${US%.*}.$OCRAPP_NAME.pids" # == contains "" or the PID(s) of the OCRAPP already running, when --part-1 was called
+  OCRAPP_STATEFILE="$SHARED_STATE_DIR/$OCRAPP_NAME.pids" # == contains "" or the PID(s) of the OCRAPP already running, when --part-1 was called
 
   # for do_health_check()
   du_params="" #="-k"
@@ -186,18 +193,18 @@ FILELIST_CNT=0; # number of files in the FILELIST
   # /bin/tcsh /bin/zsh /usr/bin/perl /usr/bin/ruby /usr/local/bin/python[3].
   WORKFLOW_SHELL="/bin/zsh"
 
-  QUEUED_FILE_MOVES_LOG="$DATA_BASE_DIR/${US%.*}.$OCRAPP_NAME.files-2-move" # <<<< contains 2 TAB separated columns: {source}\t{target}
+  QUEUED_FILE_MOVES_LOG="$SHARED_STATE_DIR/$OCRAPP_NAME.files-2-move" # <<<< contains 2 TAB separated columns: {source}\t{target}
   # A REFUSAL is not a FAILURE. The OCR ran; the verification gate judged the
   # result unusable and rolled back. part-2 records those here (2 TAB separated
   # columns: {original}\t{why}) so trigger-OCR's summary can say what actually
   # happened instead of calling it "FAILED to be OCRed" -- which sends you
   # hunting for a broken tool when the honest answer is "there was nothing to
   # OCR on that page".
-  REFUSED_FILES_LOG="$DATA_BASE_DIR/${US%.*}.$OCRAPP_NAME.refused"
+  REFUSED_FILES_LOG="$SHARED_STATE_DIR/$OCRAPP_NAME.refused"
   # Documents the OCR ran on and found no text in. They are FILED, like any
   # other success -- this list exists so the summary can say so on its own
   # line instead of hiding them inside the success total.
-  NOTEXT_FILES_LOG="$DATA_BASE_DIR/${US%.*}.$OCRAPP_NAME.notext"
+  NOTEXT_FILES_LOG="$SHARED_STATE_DIR/$OCRAPP_NAME.notext"
   # All files we got (via stdin and/or via command-line) that are not yet OCR-ed will have an entry in this file!
 
 # Every SETTING -- folders, languages, timeouts, the export -- has its one
@@ -585,7 +592,7 @@ exit;
 # other runs), and keyed by MODE alone they shared ONE registry -- so the first
 # to finish deleted the second's files, and the second then died on an input
 # list that was no longer there. Per-mode is not unique enough; per-run is.
-CLEANUP_FILELIST_FILE="$LOG_BASE_DIR/${US%.*}.$$.CLEANUP-FILELIST.log"
+CLEANUP_FILELIST_FILE="$LOG_DIR/$$.CLEANUP-FILELIST.log"
 CLEANUP_PIDS=""
 CLEANUP_DONE=""
 schedule_for_cleanup() {
@@ -823,13 +830,27 @@ getOK() { local _ASKSTRING=$1;
 
 
 
-touch() {
-  /usr/bin/touch "$1" || err 065 "touch(): /usr/bin/touch '$1' FAILED [$?]"
-  [ -z "$STATE_GROUP" ] || chown ":$STATE_GROUP" "$1" || err 068 "touch(): chown ':$STATE_GROUP' '$1' FAILED [$?] (STATE_GROUP)"
-  chmod g+w,o-rwx "$1" || err 069 "touch(): chmod g+w,o-rwx '$1' FAILED [$?]"
-  return 0
+# Gives a state or log file, or a folder of them, to STATE_GROUP and lets that
+# group write it, so that several users can share one OCR queue.
+share() {
+  [ -z "$STATE_GROUP" ] || chown ":$STATE_GROUP" "$1" || err 068 "share(): chown ':$STATE_GROUP' '$1' FAILED [$?] (STATE_GROUP)"
+  chmod g+w,o-rwx "$1" || err 069 "share(): chmod g+w,o-rwx '$1' FAILED [$?]"
 }
 
+touch() {
+  /usr/bin/touch "$1" || err 065 "touch(): /usr/bin/touch '$1' FAILED [$?]"
+  share "$1"
+}
+
+# Makes the folders its files lie in (STATE_DIR and its two siblings). A folder
+# another user's run made is left as it is: only its owner may change it.
+state_dirs() {
+  for _sd in "$STATE_DIR" "$SHARED_STATE_DIR" "$LOG_DIR"; do
+    [ -d "$_sd" ] && continue
+    mkdir -p "$_sd" || err 185 "state_dirs(): mkdir -p '$_sd' FAILED [$?]"
+    share "$_sd"
+  done
+}
 
 
 # USED BY   do_part_1 / --part-1   and   do_part_2 / --part-2    and    do_trigger_ocr / trigger-OCR
@@ -2890,11 +2911,11 @@ run_work_alive() {
 
 # Every per-run file whose owning pid is gone, one per line.
 stale_run_files() {
-  for _sf in "$DATA_BASE_DIR"/"$WHOAMI"/"${US%.*}".[0-9]*.filelist \
-             "$DATA_BASE_DIR"/"$WHOAMI"/"${US%.*}".[0-9]*.encrypted-pdfs.filelist \
-             "$LOG_BASE_DIR"/"${US%.*}".[0-9]*.CLEANUP-FILELIST.log*; do
+  for _sf in "$STATE_DIR"/[0-9]*.filelist \
+             "$STATE_DIR"/[0-9]*.encrypted-pdfs.filelist \
+             "$LOG_DIR"/[0-9]*.CLEANUP-FILELIST.log*; do
     [ -e "$_sf" ] || continue
-    _sp="${_sf##*/}"; _sp="${_sp#"${US%.*}".}"; _sp="${_sp%%.*}"
+    _sp="${_sf##*/}"; _sp="${_sp%%.*}"
     case "$_sp" in ''|*[!0-9]*) continue;; esac
     run_is_alive "$_sp" || printf '%s\n' "$_sf"
   done
@@ -4879,11 +4900,11 @@ rt_stamp_in_a_mirror() {
 # is a copy's own, under a site.conf of the test's: the machine's real flag is
 # never read, so the result cannot depend on the host running the suite.
 rt_parts_sandboxed() {
-  _ps_d="$T_TMP/parts-sandboxed"; mkdir -p -- "$_ps_d/data/$WHOAMI" "$_ps_d/log/$WHOAMI"
+  _ps_d="$T_TMP/parts-sandboxed"; mkdir -p -- "$_ps_d/data/$WHOAMI" "$_ps_d/data/${US%.*}" "$_ps_d/log/$WHOAMI"
   printf 'DATA_BASE_DIR="%s"\nLOG_BASE_DIR="%s"\n' "$_ps_d/data" "$_ps_d/log" >"$_ps_d/site.conf"
   sed "s#^SITE_CONF=.*#SITE_CONF=\"$_ps_d/site.conf\"#" "$0" >"$_ps_d/$US" && chmod 755 "$_ps_d/$US"
   printf 'PARTx_ERRORED_FLAGFILE="%s"\nTMP_PRE_INP_PATH="%s"\n' "$_ps_d/suite.flag" "$_ps_d/pre-staging" >"$_ps_d/sandbox.conf"
-  _ps_live="$_ps_d/data/${US%.*}.PARTx-ERRORED.flagfile"
+  _ps_live="$_ps_d/data/${US%.*}/PARTx-ERRORED.flagfile"
   echo "an earlier line of the live run" >"$_ps_live"
   _ps_before="$(wc -c <"$_ps_live" | tr -d ' ')"
   MY_OCR_CONFIG="$_ps_d/sandbox.conf" "$_ps_d/$US" --move-failed-to /nonexistent/quarantine --part-1 --no-log >/dev/null 2>&1
@@ -4893,6 +4914,47 @@ rt_parts_sandboxed() {
   else
     t_bad "a failing part started by the suite writes to the suite's flag, not the live one" "live flag $_ps_before -> $_ps_after bytes, suite flag $( [ -s "$_ps_d/suite.flag" ] && echo written || echo empty)"
   fi
+}
+
+# Its files lie in folders of its own -- <data>/<user>/<tool>/ for the user's,
+# <data>/<tool>/ for what every user's run shares, <log>/<user>/<tool>/ for its
+# logs -- never loose beside other tools' files. A part that fails early (a
+# --move-failed-to that is no folder) has made its input list and written its
+# error flag by then, so a copy run under a site.conf of the test's shows where
+# they land; the paths of the rest are read off this run's own values.
+rt_state_folders() {
+  _sf_d="$T_TMP/state-folders"; _sf_t="${US%.*}"
+  mkdir -p -- "$_sf_d/data/$WHOAMI" "$_sf_d/log/$WHOAMI"
+  printf 'DATA_BASE_DIR="%s"\nLOG_BASE_DIR="%s"\n' "$_sf_d/data" "$_sf_d/log" >"$_sf_d/site.conf"
+  sed "s#^SITE_CONF=.*#SITE_CONF=\"$_sf_d/site.conf\"#" "$0" >"$_sf_d/$US" && chmod 755 "$_sf_d/$US"
+  printf 'TMP_PRE_INP_PATH="%s"\n' "$_sf_d/pre-staging" >"$_sf_d/sandbox.conf"
+  MY_OCR_CONFIG="$_sf_d/sandbox.conf" "$_sf_d/$US" --move-failed-to /nonexistent/quarantine --part-1 --no-log >/dev/null 2>&1
+  _sf_u="$(find "$_sf_d/data/$WHOAMI/$_sf_t" -type f -name '*filelist' 2>/dev/null | wc -l | tr -d ' ')"
+  _sf_s="$(find "$_sf_d/data/$_sf_t" -type f 2>/dev/null | wc -l | tr -d ' ')"
+  _sf_l="$(find "$_sf_d/data" "$_sf_d/log" -type f ! -path "$_sf_d/data/$WHOAMI/$_sf_t/*" \
+             ! -path "$_sf_d/data/$_sf_t/*" ! -path "$_sf_d/log/$WHOAMI/$_sf_t/*" | sed "s#^$_sf_d/##" | xargs echo)"
+  if [ "$_sf_u" -ge 1 ] && [ "$_sf_s" -ge 1 ] && [ -z "$_sf_l" ] && [ -d "$_sf_d/log/$WHOAMI/$_sf_t" ]; then
+    t_ok "state folders: a part's input list in <data>/<user>/$_sf_t/, its error flag in <data>/$_sf_t/, nothing loose [$_sf_u+$_sf_s files]"
+  else
+    t_bad "state folders: a part's input list in <data>/<user>/$_sf_t/, its error flag in <data>/$_sf_t/, nothing loose" \
+      "user folder $_sf_u, shared folder $_sf_s, log folder $( [ -d "$_sf_d/log/$WHOAMI/$_sf_t" ] && echo there || echo missing), loose: ${_sf_l:-none}"
+  fi
+  _sf_bad=""; _sf_p=""; _sf_data="$DATA_BASE_DIR"
+  for _sf_v in LOG AUTOMATOR_LOG STDOUT_FIFO DBG_GOTTEN_FILES_FILELIST CLEANUP_FILELIST_FILE; do
+    eval "_sf_p=\$$_sf_v"
+    case "$_sf_p" in "$LOG_BASE_DIR/$WHOAMI/$_sf_t/"?*) ;; *) _sf_bad="$_sf_bad $_sf_v=$_sf_p";; esac
+  done
+  for _sf_v in PROVIDED_FILES_FILELIST ENCRYPTED_PDFS_FILELIST OCRAPP_LOCKFILE OCRAPP_MUTEX_DIR; do
+    eval "_sf_p=\$$_sf_v"
+    case "$_sf_p" in "$_sf_data/$WHOAMI/$_sf_t/"?*) ;; *) _sf_bad="$_sf_bad $_sf_v=$_sf_p";; esac
+  done
+  for _sf_v in PARTx_ERRORED_FLAGFILE DBG_FLAGFILE FORCE_FLAGFILE INTERACTIVE_FLAGFILE OCRAPP_STATEFILE \
+               QUEUED_FILE_MOVES_LOG REFUSED_FILES_LOG NOTEXT_FILES_LOG; do
+    eval "_sf_p=\$$_sf_v"
+    case "$_sf_p" in "$_sf_data/$_sf_t/"?*) ;; *) _sf_bad="$_sf_bad $_sf_v=$_sf_p";; esac
+  done
+  if [ -z "$_sf_bad" ]; then t_ok "state folders: every log, own and shared file of a run lies in its folder"
+  else t_bad "state folders: every log, own and shared file of a run lies in its folder" "outside:$_sf_bad"; fi
 }
 
 t_has() { for _th_f in "$1"/*"$2"*; do [ -e "$_th_f" ] && return 0; done; return 1; } # $1 = dir, $2 = part of a name
@@ -6043,6 +6105,7 @@ do_run_tests() {
     _rt reveal_policy && rt_reveal_policy
     _rt move_failed_to && rt_move_failed_to
     _rt parts_sandboxed && rt_parts_sandboxed
+    _rt state_folders && rt_state_folders
     _rt stall_retry && rt_stall_retry
     _rt status_health && rt_status_health
     _rt automator_3pp && rt_automator_3pp
@@ -6205,6 +6268,7 @@ if [ -n "$DO_UNINSTALL" ]; then
 fi
 
 [ -z "$WHAT" ] && WHAT="trigger-OCR" # == default action
+state_dirs
 [ -e "$DBG_FLAGFILE" ] && VRB=1 && DBG=1;
 [ -e "$FORCE_FLAGFILE" ] && FORCE_OCR=1;
 [ ! -t 0 ] && t=yes || t=no; [ $DBG ] && echo "$$|DBG: WHAT='$WHAT', STDIN ? = '$t'."

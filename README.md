@@ -148,6 +148,12 @@ every key; searched like my-ocr's, as `my-ocr-finereader.conf`):
 | `TRASH_CMD` | `/usr/bin/trash` | moves a file to the Trash, called as `<it> -- <file>`; not executable = moved there by `mv` instead |
 | `PDFINFO_CMD`, `PDFTOTEXT_CMD`, `QPDF_CMD`, `CONVERT_CMD` | under `/opt/homebrew/bin` | poppler, qpdf, ImageMagick |
 
+Its files lie in three folders it makes on its first run:
+`$DATA_BASE_DIR/$USER/my-ocr-finereader/` (each run's lists, the mutex),
+`$DATA_BASE_DIR/my-ocr-finereader/` (shared by every user's run: the queue,
+FineReader's pids, the flags) and `$LOG_BASE_DIR/$USER/my-ocr-finereader/`
+(`run.log`, `AUTOMATOR.log`).
+
 Where it works: on macOS 26 (2026-10-25: a review scan in 47 s). On
 macOS 27 Automator drops FineReader's step while it runs -- the Intel
 action loader fails building the step's interface -- so there it is DEVONthink
