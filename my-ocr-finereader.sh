@@ -1,6 +1,6 @@
 #!/bin/dash
 
-# 185 == highest used errCode
+# 186 == highest used errCode
 
 US="${0##*/}";   # get filename without path
 
@@ -1847,7 +1847,7 @@ leftover_sources_are_ours() { # $1 = leftover directory
 ocrapp_clear_stale_batch() { # $1 = staging prefix (nothing outside it is ours)
   _sb_stage="$1"
   # never touch a document while the app that owns it is running
-  [ -n "$(pgrep -x "$OCRAPP_NAME" 2>/dev/null)" ] && return 0
+  procs "$OCRAPP_NAME" -x "$OCRAPP_NAME"; [ -n "$PROCS" ] && return 0
   for _sb_d in "$OCRAPP_DOCSTORE_BASE/$OCRAPP_BUNDLE_ID"*/Untitled.FR*; do
     [ -d "$_sb_d" ] || continue
     _sb_pac="$_sb_d/_FRBatch.pac"
@@ -2011,7 +2011,8 @@ Should not be."
   ### --trigger-ocr (1) CHECK IF OCRAPP IS ALREADY RUNNING
   [ $DBG ] && x="(1) " || x="";
   touch "$OCRAPP_STATEFILE" || err 040 "Failed '$OCRAPP_STATEFILE' (OCRAPP_STATEFILE: touch, group STATE_GROUP '$STATE_GROUP', chmod g+w,o-rwx)"
-  local ocrapp_pids="$( pgrep -x "$OCRAPP_NAME"|xargs echo )"
+  # "none" here makes part-2 close the app as ours -- a person's FineReader too
+  procs "$OCRAPP_NAME" -x "$OCRAPP_NAME"; local ocrapp_pids="$PROCS"
   [ $DBG ] && echo "$$|  ~~ [trigger-OCR] (1) $OCRAPP_NAME already running? Found PID(s) '$ocrapp_pids'."
   echo "$ocrapp_pids">"$OCRAPP_STATEFILE" || err 020 "Failed to create OCRAPP_STATEFILE '$OCRAPP_STATEFILE'"
   [ $DBG ] && echo "$$|  ~~ [trigger-OCR] (1) Wrote found PID(s) to OCRAPP_STATEFILE '$OCRAPP_STATEFILE' (will be removed in step 6 in part-2)."
@@ -2172,12 +2173,14 @@ $(ls -la "$S_PATH"|sed -e "s/^/${PFX}     | /")"
     # Has the OCR app come up at all? Until it has, the hand-over may simply
     # never have been noticed -- a stall of a run that never started.
     if [ -z "$_fr_seen" ]; then
-      if pgrep -x "$OCRAPP_NAME" >/dev/null 2>&1; then
+      procs "$OCRAPP_NAME" -x "$OCRAPP_NAME"
+      if [ -n "$PROCS" ]; then
         _fr_seen=1
       elif [ "${OCRAPP_TRIGGER_WAIT:-0}" -gt 0 ]; then
         _tw=$(( _tw + 1 ))
-        if [ "$_tw" -ge "$OCRAPP_TRIGGER_WAIT" ] && [ -z "$_nudged" ] \
-           && ! pgrep -f "$US --part-1" >/dev/null 2>&1; then
+        procs "a my-ocr run's part-1" -f "$US --part-1"; _p1="$PROCS"
+        run_parts_alive; _p12="$PROCS"
+        if [ "$_tw" -ge "$OCRAPP_TRIGGER_WAIT" ] && [ -z "$_nudged" ] && [ -z "$_p1" ]; then
           _nudged=1; _tw=0
           if nudge_handover "$S_PATH/$COLLECT_INP_PATH" "$TMP_PRE_INP_PATH"; then
             echo "$$| >>> [trigger-OCR] $OCRAPP_NAME had not started ${OCRAPP_TRIGGER_WAIT}s after the hand-over -- made the hand-over again (no file was touched)"
@@ -2185,7 +2188,7 @@ $(ls -la "$S_PATH"|sed -e "s/^/${PFX}     | /")"
             echo "$$| >>> [trigger-OCR] WARNING :: could not re-make the hand-over -- the documents are still in '$S_PATH/$COLLECT_INP_PATH' or '$TMP_PRE_INP_PATH'"
           fi
         elif [ "$_tw" -ge "$OCRAPP_TRIGGER_WAIT" ] && [ -n "$_nudged" ] && [ -z "$_fa_restarted" ] \
-             && ! pgrep -f "$US --part-[12]" >/dev/null 2>&1; then
+             && [ -z "$_p12" ]; then
           # Two hand-overs and nothing fired: the dispatcher itself may be
           # WEDGED -- alive, attachments intact and enabled, launching nothing.
           # That lasted nine hours, and every check said healthy. Restart
@@ -2333,9 +2336,11 @@ t_bad() { T_FAIL=$(( $T_FAIL + 1 )); printf '  FAIL  %s\n' "$1"
 t_skip() { T_SKIP=$((T_SKIP + 1)); printf '  SKIP  %s\n' "$1"; }
 
 # Why the process list cannot be read here, printed; 1 when it can. A sandbox
-# refuses it: pgrep then exits 3, "Cannot get process list".
-# A test that starts stand-in processes and checks that the tool SEES them
-# proves nothing there -- every lookup answers "none".
+# refuses it: pgrep then exits 3, "Cannot get process list",
+# and the tool stops on any lookup (err 186). do_run_tests asks once, keeps the
+# answer in T_NO_PROC_LIST and then puts a pgrep that answers "none" first on
+# PATH -- what a test whose stand-ins never run expects. A test that must SEE a
+# process skips on T_NO_PROC_LIST.
 t_no_proc_list() {
   _np_o="$(pgrep -x my-ocr-no-such-process 2>&1)"; _np_rc=$?
   [ "$_np_rc" -le 1 ] && return 1
@@ -2535,7 +2540,7 @@ rt_wait_is_evidence_based() {
   _w="$(awk '/### --trigger-ocr \(5\)/,/^  done$/' "$0")"
   _ok=1
   # it must consult whether the OCR app is actually running
-  case "$_w" in *"pgrep -x \"\$OCRAPP_NAME\""*) ;; *) _ok=0;; esac
+  case "$_w" in *"procs \"\$OCRAPP_NAME\" -x \"\$OCRAPP_NAME\""*) ;; *) _ok=0;; esac
   # and it must NOT bound the loop by a clock
   case "$_w" in *"AUTOMATOR_TIMEOUT"*|*"i -le \$i_max"*|*"i -lt \$i_max"*) _ok=0;; esac
   [ "$_ok" = 1 ] && t_ok "the AUTOMATOR wait ends on evidence, never on a clock" \
@@ -2680,7 +2685,7 @@ do_status() {
   for _st_d in "$OCRAPP_DOCSTORE_BASE/$OCRAPP_BUNDLE_ID"*/Untitled.FR*; do [ -d "$_st_d" ] && _st_lo=$(( _st_lo + 1 )); done
   _st_sf="$(stale_run_files | awk 'END{print NR+0}')"
   _st_ef=0; [ -s "$PARTx_ERRORED_FLAGFILE" ] && _st_ef="$(awk 'END{print NR+0}' "$PARTx_ERRORED_FLAGFILE")"
-  _st_pa="$(run_parts_alive)"; _st_pn="$(echo "$_st_pa" | awk '{print NF}')"
+  run_parts_alive; _st_pa="$PROCS"; _st_pn="$(echo "$_st_pa" | awk '{print NF}')"
   # EMPTY staging is harmless -- every part-1/part-2 creates it, and the next
   # hand-over reuses it; only one that still HOLDS documents is debris
   _st_sd="none"; for _st_d in "$TMP_PRE_INP_PATH" "$S_PATH/${TMP_PRE_INP_PATH##*/}"; do
@@ -2919,20 +2924,34 @@ do_stamp_version() {
 # not "dead", and a long OCR is not a crashed one.
 run_is_alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
 
+# The pids pgrep finds for its arguments, in PROCS ("" = none). A lookup that
+# FAILS is not "none": in a sandbox pgrep exits 3 "Cannot get process list",
+# and that empty answer let the preflight repair a live run's queue and
+# 'reset go' go ahead. So every lookup whose "none" allows a step that acts on
+# a run's work asks this, and a failed one stops with an ERROR naming it.
+# Call it directly, never in $(...): err would end only that subshell.
+procs() { # $1 = what is looked for, in words; the rest = pgrep's arguments
+  _pc_what="$1"; shift
+  PROCS="$(pgrep "$@" 2>&1)"; _pc_rc=$?
+  [ "$_pc_rc" -le 1 ] || err 186 "cannot tell whether $_pc_what is at work: pgrep $* exited $_pc_rc ($(printf '%s' "$PROCS" | tail -n 1)) -- stopped before anything that would act on it"
+  PROCS="$(printf '%s\n' "$PROCS" | awk '/^[0-9]+$/' | xargs echo)"
+}
+
 # A run is more than its trigger's pid: Automator runs its part-1 and part-2,
 # and between them the OCR app works on the batch. When the trigger is killed
-# all of that carries on. Prints the pids of the parts still running, if any.
-run_parts_alive() { pgrep -f "$US --part-[12]" 2>/dev/null | xargs echo; }
+# all of that carries on. Leaves the pids of the parts still running in PROCS.
+run_parts_alive() { procs "a my-ocr run's part-1/part-2" -f "$US --part-[12]"; }
 
-# What of a run is still at work, if anything, printed; 0 when something is.
-# The OCR app counts only while the queue says a batch was handed over -- a
+# What of a run is still at work, if anything, in WORK_ALIVE; 0 when something
+# is. The OCR app counts only while the queue says a batch was handed over -- a
 # FineReader a person opened is nobody's run.
 run_work_alive() {
-  _rw="$(run_parts_alive)"
-  [ -n "$_rw" ] && { echo "its part-1/part-2 (pid(s) $_rw)"; return 0; }
+  WORK_ALIVE=""
+  run_parts_alive
+  [ -n "$PROCS" ] && { WORK_ALIVE="its part-1/part-2 (pid(s) $PROCS)"; return 0; }
   [ -s "$QUEUED_FILE_MOVES_LOG" ] || return 1
-  _rw="$(pgrep -x "$OCRAPP_NAME" 2>/dev/null | xargs echo)"
-  [ -n "$_rw" ] && { echo "$OCRAPP_NAME on its batch (pid(s) $_rw)"; return 0; }
+  procs "$OCRAPP_NAME" -x "$OCRAPP_NAME"
+  [ -n "$PROCS" ] && { WORK_ALIVE="$OCRAPP_NAME on its batch (pid(s) $PROCS)"; return 0; }
   return 1
 }
 
@@ -3049,8 +3068,8 @@ retry_stalled_chunk() { # $1 = documents this run handed over
   # the workflow run that carried the stalled attempt must be over, or its
   # part-2 would act on the new one
   _rt_w=0
-  while [ -n "$(run_parts_alive)" ] && [ "$_rt_w" -lt 30 ]; do sleep 1; _rt_w=$(( _rt_w + 1 )); done
-  _rt_pa="$(run_parts_alive)"
+  while run_parts_alive; [ -n "$PROCS" ] && [ "$_rt_w" -lt 30 ]; do sleep 1; _rt_w=$(( _rt_w + 1 )); done
+  _rt_pa="$PROCS"
   if [ -n "$_rt_pa" ]; then
     echo "$$| >>> [trigger-OCR] no retry: part-1/part-2 of the stalled attempt still running after ${_rt_w}s (pid(s) $_rt_pa)"; return 1
   fi
@@ -3319,8 +3338,8 @@ self_heal() {
 # caller refuses and nothing has been touched.
 preflight_dead_queue() {
   _pf_w=0
-  while _pf_what="$(run_work_alive)"; do
-    [ "$_pf_w" -eq 0 ] && echo "$$| >>> [trigger-OCR] the run before this one is gone, but its work is not: $_pf_what -- waiting for it to finish"
+  while run_work_alive; do
+    [ "$_pf_w" -eq 0 ] && echo "$$| >>> [trigger-OCR] the run before this one is gone, but its work is not: $WORK_ALIVE -- waiting for it to finish"
     [ "$_pf_w" -ge "${OCRAPP_TIMEOUT:-1800}" ] && {
       echo "$$| >>> [trigger-OCR] still at work after ${_pf_w}s -- not touching it"; return 1; }
     sleep 5; _pf_w=$(( _pf_w + 5 ))
@@ -3467,7 +3486,7 @@ do_reset() {
     fi
   fi
   # ...and a run whose trigger is gone may still have its parts at work.
-  _rs_pa="$(run_parts_alive)"
+  run_parts_alive; _rs_pa="$PROCS"
   if [ -n "$_rs_pa" ]; then
     echo "  >> a my-ocr run's part-1/part-2 is still at work (pid(s) $_rs_pa) -- nothing reset."
     echo "     Wait for it, or stop it first. reset never interrupts real work."
@@ -4479,6 +4498,7 @@ rt_split_pref() {
 rt_fa_restart() {
   # LIVE, with a stand-in for the dispatcher: a renamed 'sleep'. The real one
   # is never touched by the suite.
+  [ -n "$T_NO_PROC_LIST" ] && { t_skip "fa_restart: $T_NO_PROC_LIST -- its stand-in dispatcher could not be seen"; return 0; }
   _fr_d="$T_TMP/fa-restart"; mkdir -p "$_fr_d"
   _fr_n="mofad$$"; ln -s /bin/sleep "$_fr_d/$_fr_n"
   # shellcheck disable=SC2030,SC2031  # deliberate: the subshell keeps the
@@ -4644,7 +4664,7 @@ rt_preflight_repair() {
   # already filed. The NEXT run holds the mutex (a live owner -- itself), so
   # 'reset' refuses; the pre-flight repair must not -- but only once nothing of
   # the dead run is still at work.
-  _pr_why="$(t_no_proc_list)" && { t_skip "preflight_repair: $_pr_why -- its stand-in processes would look gone"; return 0; }
+  [ -n "$T_NO_PROC_LIST" ] && { t_skip "preflight_repair: $T_NO_PROC_LIST -- its stand-in processes would look gone"; return 0; }
   _pr="$T_TMP/preflight"
   _pr_world() {
     rm -rf "$_pr"; mkdir -p "$_pr/bin" "$_pr/pub/my-ocr.pre_,ocr.in_TMP-path" "$_pr/filed" "$_pr/lib/mutex"
@@ -4786,6 +4806,35 @@ rt_preflight_repair() {
   else
     t_bad "cleanup: the mutex is released only after the shared staging and queue log are gone" "order broken in cleanup()"
   fi
+}
+
+rt_proc_lookup_fails() {
+  # THE REAL CASE (2026-11-30, a sandbox): pgrep exits 3,
+  # "Cannot get process list". A killed run's queue log and its staged copy are
+  # there. That failed lookup read as "nothing at work": the preflight repaired
+  # the queue -- trashing the copy -- and 'reset go' went ahead. Both must
+  # refuse with an ERROR naming the lookup, and leave queue and copy in place.
+  _pl="$T_TMP/proc-lookup-fails"; _pl_c="$_pl/pub/my-ocr.pre_,ocr.in_TMP-path/doc.#1.pdf"
+  mkdir -p "$_pl/bin" "$_pl/stub" "${_pl_c%/*}" "$_pl/filed" "$_pl/lib"
+  printf '#!/bin/dash\nshift 2>/dev/null\nrm -rf "$@"\n' >"$_pl/bin/trash"; chmod +x "$_pl/bin/trash"
+  printf '#!/bin/dash\necho "pgrep: Cannot get process list" >&2\nexit 3\n' >"$_pl/stub/pgrep"; chmod +x "$_pl/stub/pgrep"
+  printf 'the document\n' >"$_pl/filed/doc.pdf"; cp "$_pl/filed/doc.pdf" "$_pl_c"
+  printf '%s\t%s\t%s\t%s\n' "$_pl/orig/doc.pdf" "$_pl_c" "$_pl/out/doc.#1.pdf" "$_pl/filed/doc.pdf" >"$_pl/lib/files-2-move"
+  _pl_o="$(
+    t_reset_sandbox "$_pl"; PATH="$_pl/stub:$PATH"
+    ( preflight_dead_queue ) >"$_pl/pf.out" 2>&1; echo "PF-RC=$?"
+    [ -s "$QUEUED_FILE_MOVES_LOG" ] && [ -e "$_pl_c" ] && echo "PF-KEPT"
+    ( do_reset go ) >"$_pl/reset.out" 2>&1; echo "RESET-RC=$?"
+    [ -s "$QUEUED_FILE_MOVES_LOG" ] && [ -e "$_pl_c" ] && echo "RESET-KEPT"
+  )"
+  for _pl_w in pf:preflight reset:"reset go"; do
+    _pl_f="$_pl/${_pl_w%%:*}.out"; _pl_t="${_pl_w#*:}: a process lookup that fails (pgrep rc 3) is no 'nothing at work' -- ERROR naming it, queue and copy kept"
+    _pl_k="$(echo "${_pl_w%%:*}" | tr '[:lower:]' '[:upper:]')"
+    case "$_pl_o" in *"$_pl_k-RC=0"*) t_bad "$_pl_t" "$_pl_o // $(cat "$_pl_f")"; continue;; esac
+    case "$_pl_o" in *"$_pl_k-KEPT"*) ;; *) t_bad "$_pl_t" "$_pl_o // $(cat "$_pl_f")"; continue;; esac
+    if grep -q "ERROR 186 .*cannot tell whether .* exited 3 (pgrep: Cannot get process list)" "$_pl_f"; then t_ok "$_pl_t"
+    else t_bad "$_pl_t" "no ERROR naming the lookup: $(cat "$_pl_f")"; fi
+  done
 }
 
 # A run removes what it creates: the errored flag was scheduled for cleanup only
@@ -6119,6 +6168,12 @@ do_run_tests() {
   # into the suite's own directory.
   printf 'PARTx_ERRORED_FLAGFILE="%s"\nTMP_PRE_INP_PATH="%s"\n' \
     "$T_TMP/partx-errored.flag" "$T_TMP/pre-staging" >"$T_TMP/sandbox.conf"
+  if T_NO_PROC_LIST="$(t_no_proc_list)"; then
+    mkdir -p "$T_TMP/pgrep-none"
+    printf '#!/bin/dash\nexit 1\n' >"$T_TMP/pgrep-none/pgrep"
+    chmod +x "$T_TMP/pgrep-none/pgrep"
+    PATH="$T_TMP/pgrep-none:$PATH"
+  fi
   # the tests, in order: one literal call each, in ONE list -- run twice:
   # first _rt only counts (and returns 1, so no test runs), then it reports.
   # TAP-style: "1..N" first, then "ok K - name" / "not ok K - name"
@@ -6157,6 +6212,7 @@ do_run_tests() {
     _rt reset_log_last && rt_reset_log_last
     _rt reset_stable && rt_reset_stable
     _rt preflight_repair && rt_preflight_repair
+    _rt proc_lookup_fails && rt_proc_lookup_fails
     _rt errflag_cleanup && rt_errflag_cleanup
     _rt version_clone && rt_version_clone
     _rt stamp_head_moved && rt_stamp_head_moved
@@ -6183,6 +6239,7 @@ do_run_tests() {
   _rt_tests
   echo "1..$_rt_n"
   echo "# $US --run-tests   ($(head -n 1 "$0"))"
+  [ -n "$T_NO_PROC_LIST" ] && echo "# $T_NO_PROC_LIST: pgrep answers 'none' for the tests"
   _rt_k=0; _rt_prev=""; _rt_bad=0
   _rt() {   # closes the test before it, opens the next -- unless the filter leaves it out
     if [ -n "$_rt_prev" ]; then
