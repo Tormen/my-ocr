@@ -23,9 +23,6 @@ SCRIPT_RELEASE="v1.1-2-g7390e8c"
 # there, and that is what proves a repository is this tool's own.
 SCRIPT_PARENT="61cc323"
 
-WHOAMI="$(/usr/bin/whoami)"
-[ "$USER" = "$WHOAMI" ] || err 126 "USER '$USER' ? != ? '$WHOAMI' WHOAMI"
-
 err() { ERR_CODE="$1"; [ -z "$2" ] && local msg="Please fix." || local msg="$2"; [ -z "$3" ] && local exitCode=1 || local exitCode="$3";
   #echo "$$|DBG: err() WHAT='$WHAT'"
   case "$WHAT" in part-1|part-2) # if --part-1 | --part-2  --> (i) NFY     --> (ii) create PARTx_ERRORED_FLAGFILE (for do_trigger_ocr() to find)!
@@ -39,6 +36,9 @@ err() { ERR_CODE="$1"; [ -z "$2" ] && local msg="Please fix." || local msg="$2";
   ( echo "$$|"; echo "$$|$( date +"%Y-%m-%d_%H%M.%S") [$WHAT] ERROR $ERR_CODE [$exitCode]: $msg" ) 1>&2
   exit $exitCode;
 }
+
+WHOAMI="$(/usr/bin/whoami)"
+[ "$USER" = "$WHOAMI" ] || WHAT='' err 126 "USER '$USER' ? != ? '$WHOAMI' WHOAMI"
 
 # The site's values for every tool, from SITE_CONF -- the one site path this
 # tool reads: DATA_BASE_DIR and LOG_BASE_DIR, under which every state and log
@@ -2330,6 +2330,22 @@ T_PASS=0; T_FAIL=0; T_TMP=""
 t_ok()  { T_PASS=$(( $T_PASS + 1 )); printf '  ok    %s\n' "$1"; }
 t_bad() { T_FAIL=$(( $T_FAIL + 1 )); printf '  FAIL  %s\n' "$1"
           [ -n "$2" ] && printf '        %s\n' "$2"; return 0; }
+
+# A mismatched USER must stop before even the help handler or part logging.
+rt_user_mismatch() {
+  _um_user="${WHOAMI}_mismatch"
+  _um_rc=0
+  USER="$_um_user" WHAT=part-1 NFY='' PARTx_ERRORED_FLAGFILE="$T_TMP/user-mismatch.flag" \
+    MY_OCR_CONFIG=/dev/null "$0" --help >"$T_TMP/user-mismatch.out" 2>"$T_TMP/user-mismatch.err" || _um_rc=$?
+  if [ "$_um_rc" -eq 1 ] && [ ! -s "$T_TMP/user-mismatch.out" ] &&
+     [ ! -e "$T_TMP/user-mismatch.flag" ] &&
+     grep -Fq "ERROR 126 [1]: USER '$_um_user' ? != ? '$WHOAMI' WHOAMI" "$T_TMP/user-mismatch.err"; then
+    t_ok "mismatched USER stops with ERROR 126"
+  else
+    t_bad "mismatched USER stops with ERROR 126" \
+          "rc $_um_rc, stdout: $(head -n 1 "$T_TMP/user-mismatch.out"), stderr: $(cat "$T_TMP/user-mismatch.err")"
+  fi
+}
 
 # --- the shebang decides what ps shows, which cleanup() greps for
 rt_shebang() {
@@ -6096,6 +6112,7 @@ do_run_tests() {
   # TAP-style: "1..N" first, then "ok K - name" / "not ok K - name"
   _rt_tests() {
     _rt shebang && rt_shebang
+    _rt user_mismatch && rt_user_mismatch
     _rt err_codes_unique && rt_err_codes_unique
     _rt dash_syntax && rt_dash_syntax
     _rt file_option && rt_file_option
