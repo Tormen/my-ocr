@@ -2325,11 +2325,22 @@ ${_retry_done:+It had already been retried once. }Giving up: closing it, and the
 ## bug. Anything that cannot be checked without starting a real OCR is not a
 ## test here -- it is exercised by hand and said so in the design.
 
-T_PASS=0; T_FAIL=0; T_TMP=""
+T_PASS=0; T_FAIL=0; T_SKIP=0; T_TMP=""
 
 t_ok()  { T_PASS=$(( $T_PASS + 1 )); printf '  ok    %s\n' "$1"; }
 t_bad() { T_FAIL=$(( $T_FAIL + 1 )); printf '  FAIL  %s\n' "$1"
           [ -n "$2" ] && printf '        %s\n' "$2"; return 0; }
+t_skip() { T_SKIP=$((T_SKIP + 1)); printf '  SKIP  %s\n' "$1"; }
+
+# Why the process list cannot be read here, printed; 1 when it can. A sandbox
+# refuses it: pgrep then exits 3, "Cannot get process list".
+# A test that starts stand-in processes and checks that the tool SEES them
+# proves nothing there -- every lookup answers "none".
+t_no_proc_list() {
+  _np_o="$(pgrep -x my-ocr-no-such-process 2>&1)"; _np_rc=$?
+  [ "$_np_rc" -le 1 ] && return 1
+  printf 'the process list cannot be read here (pgrep rc %s: %s)' "$_np_rc" "$(printf '%s' "$_np_o" | tail -n 1)"
+}
 
 # A mismatched USER must stop before even the help handler or part logging.
 rt_user_mismatch() {
@@ -4633,6 +4644,7 @@ rt_preflight_repair() {
   # already filed. The NEXT run holds the mutex (a live owner -- itself), so
   # 'reset' refuses; the pre-flight repair must not -- but only once nothing of
   # the dead run is still at work.
+  _pr_why="$(t_no_proc_list)" && { t_skip "preflight_repair: $_pr_why -- its stand-in processes would look gone"; return 0; }
   _pr="$T_TMP/preflight"
   _pr_world() {
     rm -rf "$_pr"; mkdir -p "$_pr/bin" "$_pr/pub/my-ocr.pre_,ocr.in_TMP-path" "$_pr/filed" "$_pr/lib/mutex"
@@ -6175,17 +6187,20 @@ do_run_tests() {
   _rt() {   # closes the test before it, opens the next -- unless the filter leaves it out
     if [ -n "$_rt_prev" ]; then
       _rt_k=$((_rt_k + 1))
-      if [ "$T_FAIL" = "$_rt_bad" ]; then echo "ok $_rt_k - $_rt_prev"; else echo "not ok $_rt_k - $_rt_prev"; fi
+      if [ "$T_FAIL" != "$_rt_bad" ]; then echo "not ok $_rt_k - $_rt_prev"
+      elif [ "$T_SKIP" != "$_rt_skip" ]; then echo "ok $_rt_k - $_rt_prev # SKIP"
+      else echo "ok $_rt_k - $_rt_prev"; fi
     fi
     _rt_prev=""
     case "$1" in *"$RT_FILTER"*) ;; *) return 1 ;; esac
-    _rt_prev=$1; _rt_bad=$T_FAIL
+    _rt_prev=$1; _rt_bad=$T_FAIL; _rt_skip=$T_SKIP
   }
   _rt_tests
   _rt ""
   rm -rf "$T_TMP"
   echo "  ----"
-  printf '  %d passed, %d failed\n' "$T_PASS" "$T_FAIL"
+  if [ "$T_SKIP" -gt 0 ]; then printf '  %d passed, %d failed, %d skipped\n' "$T_PASS" "$T_FAIL" "$T_SKIP"
+  else printf '  %d passed, %d failed\n' "$T_PASS" "$T_FAIL"; fi
   [ "$T_FAIL" -eq 0 ]
 }
 
