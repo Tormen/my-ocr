@@ -4352,9 +4352,21 @@ rt_trash_by_mv() {
 # shellcheck disable=SC2030,SC2031,SC2016  # each read_site runs in a subshell of its own, on purpose; the '$' in the site file's comment is the literal under test
 rt_site_conf() {
   _sc_d="$T_TMP/site"; mkdir "$_sc_d" "$_sc_d/farm"
-  _sc_o="$(grep -nE '/var/(lib|log)/site' "$0")"
-  if [ -z "$_sc_o" ]; then t_ok "site: no state or log directory of this site in the script"
-  else t_bad "site: no state or log directory of this site in the script" "$_sc_o"; fi
+  # What a site is, only its file knows: the values are read from it, so the
+  # script names none of them even here. CONFIG_SEARCH_DIR is left out -- it
+  # is where the file itself sits, which SITE_CONF's default has to name.
+  if [ -r "$SITE_CONF" ]; then
+    _sc_o=""
+    for _sc_k in DATA_BASE_DIR LOG_BASE_DIR CONFIG_OFFER_DIR CONFIG_LOCAL_DIR MY_HOME HUB_DIR; do
+      _sc_v="$(sed -n "s/^$_sc_k=\"\\(.*\\)\"\$/\\1/p" "$SITE_CONF" | head -n 1)"
+      [ -n "$_sc_v" ] || continue
+      _sc_o="$_sc_o$(grep -n -F -e "$_sc_v" "$0" | head -n 2)"
+    done
+    if [ -z "$_sc_o" ]; then t_ok "site: no value of this site's file ($SITE_CONF) in the script"
+    else t_bad "site: no value of this site's file ($SITE_CONF) in the script" "$_sc_o"; fi
+  else
+    t_skip "site: no site file here ($SITE_CONF) -- no site value to look for in the script"
+  fi
   _sc_o=$( (DATA_BASE_DIR=/elsewhere; export DATA_BASE_DIR; SITE_CONF="$_sc_d/none"; read_site
             printf '%s|%s|%s' "$DATA_BASE_DIR" "$LOG_BASE_DIR" "$CONFIG_SEARCH_DIR") 2>&1)
   if [ "$_sc_o" = "/var/db|/var/log|" ]; then t_ok "site: none = the neutral bases, the environment ignored"
@@ -6059,13 +6071,6 @@ rt_site_values_from_config() {
     t_bad "site values: the workflow setup writes calls WORKFLOW_MY_OCR, in both steps" \
           "$(grep -e '--part-' "$_sv_p" 2>&1 | head -n 2) // $(tail -n 1 "$_sv_d/wf.out")"
   fi
-
-  # and the code itself: no site tree, group or account. The pattern is built
-  # from pieces, so that this test's own lines do not match it.
-  _sv_p="/si""te|site-gr""oup|/site/ho""me"
-  _sv_o="$(grep -n -E "$_sv_p" "$0" | grep -v '^[0-9]*:SITE_CONF="[^"]*"$')"
-  if [ -z "$_sv_o" ]; then t_ok "site values: the code names none -- only SITE_CONF's path"
-  else t_bad "site values: the code names none -- only SITE_CONF's path" "$(printf '%s' "$_sv_o" | head -n 3)"; fi
 }
 
 # A REFUSAL is not a FAILURE. One refused page used to report the whole run as
