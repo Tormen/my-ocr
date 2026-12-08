@@ -5177,7 +5177,7 @@ rt_stall_retry() {
 # creates one, and it is harmless.
 rt_status_health() {
   _sh="$T_TMP/health"; rm -rf "$_sh"; mkdir -p "$_sh/lib" "$_sh/pub" "$_sh/tmp-stage" "$_sh/docstore" "$_sh/live"
-  # the machine's own folders hold files of its gone runs (mac2, 2026-11-30:
+  # the machine's own folders hold files of its gone runs (2026-11-30:
   # 'stale files 4'); pids above macOS's 99998 are never alive
   for _sh_f in 99999990.filelist 99999991.encrypted-pdfs.filelist 99999992.CLEANUP-FILELIST.log.part-1 99999993.CLEANUP-FILELIST.log.part-2; do
     : >"$_sh/live/$_sh_f"; done
