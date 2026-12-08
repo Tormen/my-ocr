@@ -21,7 +21,7 @@ SCRIPT_RELEASE="v1.1-2-g7390e8c"
 # The commit the stamped one sits on. SCRIPT_COMMIT itself is never pushed --
 # the amend replaces it -- so no other clone has it; its parent is always
 # there, and that is what proves a repository is this tool's own.
-SCRIPT_PARENT="61cc323"
+SCRIPT_PARENT="7a8b069"
 
 err() { ERR_CODE="$1"; [ -z "$2" ] && local msg="Please fix." || local msg="$2"; [ -z "$3" ] && local exitCode=1 || local exitCode="$3";
   #echo "$$|DBG: err() WHAT='$WHAT'"
