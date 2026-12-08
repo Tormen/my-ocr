@@ -5620,7 +5620,7 @@ rt_concurrency_state() {
     *"build "*) t_ok "--version prints a build id taken from the file itself";;
     *) t_bad "--version prints a build id taken from the file itself" "got: $_v";;
   esac
-  # THE REAL CASE (2026-12-08, my-rollout on mac3): a pending copy is asked as
+  # THE REAL CASE (2026-12-08, my-rollout): a pending copy is asked as
   # its source file, my-ocr-finereader.sh, and the line must open with the
   # TOOL's name -- it opened with the file's, and my-rollout filed no-version.
   case "$_v" in
