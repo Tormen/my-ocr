@@ -3,6 +3,9 @@
 # 186 == highest used errCode
 
 US="${0##*/}";   # get filename without path
+# The tool's name, as --version names it: $0 is the FILE's name, and my-rollout
+# asks a pending copy as its source file, my-ocr-finereader.sh.
+NAME="my-ocr-finereader"
 
 NL="
 "
@@ -2799,15 +2802,15 @@ do_version() {
       _vtag="${_vd%-*-g*}"
       _vn="${_vd%-g*}"; _vn="${_vn##*-}"
       if [ "$_vn" = 0 ]; then
-        echo "$US $SCRIPT_VERSION ($_vd: the $_vtag tag, build $_bid)"
+        echo "$NAME $SCRIPT_VERSION ($_vd: the $_vtag tag, build $_bid)"
       else
-        echo "$US $SCRIPT_VERSION+$_vn ($_vd: $_vn commit(s) past $_vtag, unreleased, build $_bid)"
+        echo "$NAME $SCRIPT_VERSION+$_vn ($_vd: $_vn commit(s) past $_vtag, unreleased, build $_bid)"
       fi ;;
     *)
       if [ -n "$SCRIPT_COMMIT" ]; then
-        echo "$US $SCRIPT_VERSION (commit $SCRIPT_COMMIT, build $_bid)"
+        echo "$NAME $SCRIPT_VERSION (commit $SCRIPT_COMMIT, build $_bid)"
       else
-        echo "$US $SCRIPT_VERSION (build $_bid, unstamped)"
+        echo "$NAME $SCRIPT_VERSION (build $_bid, unstamped)"
       fi ;;
   esac
 }
@@ -5604,6 +5607,13 @@ rt_concurrency_state() {
   case "$_v" in
     *"build "*) t_ok "--version prints a build id taken from the file itself";;
     *) t_bad "--version prints a build id taken from the file itself" "got: $_v";;
+  esac
+  # THE REAL CASE (2026-12-08, my-rollout on mac3): a pending copy is asked as
+  # its source file, my-ocr-finereader.sh, and the line must open with the
+  # TOOL's name -- it opened with the file's, and my-rollout filed no-version.
+  case "$_v" in
+    "my-ocr-finereader v"*) t_ok "--version opens with the tool's name, whatever the file is called";;
+    *) t_bad "--version opens with the tool's name, whatever the file is called" "got: $_v";;
   esac
   # The number NAMES the release these bytes are based on; only a release
   # commit sets it. Whether this build IS that release is what the describe
