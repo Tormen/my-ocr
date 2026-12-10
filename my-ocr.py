@@ -1337,11 +1337,15 @@ def build_id() -> str:
 
 def version_line() -> str:
     """The exact bytes (build id) and, in a checkout of my-ocr's OWN repository,
-    git's describe string -- a copy in a foreign repo must not read that one's
-    tags as its releases. The link is followed first: an installed link may
-    point into another repo."""
+    how far they are past the release they are based on. The release commit is
+    the last one that changed the SCRIPT_VERSION line -- `my-rollout release`
+    tags nothing, so the nearest tag lags every release -- and the count takes
+    this file's commits only: the repository holds my-ocr-finereader.sh too.
+    Base, HEAD and count are printed verbatim. A copy in a foreign repo must
+    not count that one's history; the link is followed first, as an installed
+    link may point into another repo."""
     me = Path(os.path.realpath(__file__))
-    desc = SCRIPT_COMMIT
+    bid = build_id()
 
     def git(*a: str) -> str:
         r = subprocess.run(["git", "-C", str(me.parent), *a], capture_output=True, text=True, timeout=10)
@@ -1350,10 +1354,16 @@ def version_line() -> str:
     try:
         if git("remote", "get-url", "origin").endswith((REPOSITORY, REPOSITORY + ".git")) \
                 and git("ls-files", me.name) == me.name:
-            desc = git("describe", "--tags", "--long", "--always", "--dirty") or desc
+            base = git("log", "-n", "1", "--format=%h", "-G", "^SCRIPT_VERSION:", "--", me.name)
+            n = git("rev-list", "--count", f"{base}..HEAD", "--", me.name) if base else ""
+            if n == "0":
+                return f"{SCRIPT_NAME} {SCRIPT_VERSION} ({base}: the {SCRIPT_VERSION} release commit, build {bid})"
+            if n:
+                return (f"{SCRIPT_NAME} {SCRIPT_VERSION}+{n} ({base}..{git('rev-parse', '--short', 'HEAD')}: {n} "
+                        f"commit(s) of {SCRIPT_NAME} past the {SCRIPT_VERSION} release, unreleased, build {bid})")
     except (OSError, subprocess.SubprocessError):
         pass
-    return f"{SCRIPT_NAME} {SCRIPT_VERSION} ({desc}, build {build_id()})"
+    return f"{SCRIPT_NAME} {SCRIPT_VERSION} ({SCRIPT_COMMIT}, build {bid})"
 
 
 def cmd_test_mail(s: Settings) -> int:
@@ -2197,7 +2207,62 @@ def t_notify_cmd_is_the_configs(t: T) -> None:
 
 def t_version(t: T) -> None:
     rc, out, _ = t.run(["--version"])
-    t.check(rc == 0 and out.startswith(f"{SCRIPT_NAME} {SCRIPT_VERSION} (") and f"build {build_id()})" in out, out)
+    t.check(rc == 0 and out.startswith((f"{SCRIPT_NAME} {SCRIPT_VERSION} (", f"{SCRIPT_NAME} {SCRIPT_VERSION}+"))
+            and f"build {build_id()})" in out, out)
+
+
+def t_version_counts_from_the_release(t: T) -> None:
+    """THE REAL CASE (2026-12-09, sh/my-appleRAID): after the untagged v8.3
+    release and one commit, --version read 'v8.3+27 (v8.2-27-g6f0cfe9: 27
+    commit(s) past v8.2 ...)' -- the number from the release, the count from
+    the last tag, because `my-rollout release` tags nothing. Here: 8.2 tagged,
+    a commit, 8.3 released untagged, then a commit of this file and one of
+    another -- the repository holds my-ocr-finereader.sh too."""
+    repo = t.dir / "repo"
+    repo.mkdir()
+    me = repo / "my-ocr.py"
+    src = Path(os.path.realpath(__file__)).read_text(encoding="utf-8")
+
+    def git(*a: str) -> str:
+        r = subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@example.invalid", "-c", "user.name=t", *a],
+                           capture_output=True, text=True, timeout=30)
+        t.check(r.returncode == 0, f"git {a}: {r.stderr}")
+        return r.stdout.strip()
+
+    def release(number: str) -> None:
+        me.write_text(re.sub(r'(?m)^SCRIPT_VERSION: Final = "[^"]*"', f'SCRIPT_VERSION: Final = "{number}"', src),
+                      encoding="utf-8")
+
+    def version() -> str:
+        r = subprocess.run([sys.executable, str(me), "--version"], capture_output=True, text=True, timeout=60)
+        return r.stdout.strip()
+
+    git("init", "-q")
+    git("remote", "add", "origin", f"https://example.invalid/{REPOSITORY}.git")
+    release("8.2")
+    git("add", "my-ocr.py")
+    git("commit", "-qm", "8.2")
+    git("tag", "8.2")
+    with me.open("a", encoding="utf-8") as f:
+        f.write("# work\n")
+    git("commit", "-qam", "work")
+    src = me.read_text(encoding="utf-8")
+    release("8.3")
+    git("commit", "-qam", "release 8.3")
+    rel = git("rev-parse", "--short", "HEAD")
+    out = version()
+    t.check(out.startswith(f"{SCRIPT_NAME} 8.3 ({rel}: the 8.3 release commit, build ") and "8.2" not in out,
+            f"at the untagged release commit: {out}")
+    with me.open("a", encoding="utf-8") as f:
+        f.write("# fix\n")
+    git("commit", "-qam", "fix")
+    (repo / "other").write_text("x\n", encoding="utf-8")
+    git("add", "other")
+    git("commit", "-qm", "other")
+    head = git("rev-parse", "--short", "HEAD")
+    out = version()
+    t.check(out.startswith(f"{SCRIPT_NAME} 8.3+1 ({rel}..{head}: 1 commit(s) of {SCRIPT_NAME} past the 8.3 release, "
+                           "unreleased, build ") and "8.2" not in out, f"one commit past the untagged release: {out}")
 
 
 def t_help_claims(t: T) -> None:
@@ -2270,7 +2335,7 @@ TESTS: Final[List[Callable[[T], None]]] = [
     t_timeout_retry_resolves, t_timeout_twice_stops, t_original_never_absent, t_skips, t_stdin_only_when_no_names,
     t_mutex, t_status, t_reset_two_phase, t_config_read_never_run, t_create_config,
     t_site_conf_gives_the_bases_and_the_search, t_output_layers, t_ctrl_c,
-    t_bug_trace, t_test_mail, t_notify_cmd_is_the_configs, t_version, t_help_claims, t_python39_grammar, t_applescript_words, t_waits_for_inbox, t_sweep_reads_children_once,
+    t_bug_trace, t_test_mail, t_notify_cmd_is_the_configs, t_version, t_version_counts_from_the_release, t_help_claims, t_python39_grammar, t_applescript_words, t_waits_for_inbox, t_sweep_reads_children_once,
     t_err_codes_unique,
 ]
 

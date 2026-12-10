@@ -17,10 +17,6 @@ NL="
 # repository. The build id is a hash of this file, so it is right even unstamped.
 SCRIPT_VERSION="v1.1"
 SCRIPT_COMMIT="7390e8c"           # rewritten by 'my-ocr stamp-version'
-# What git said when this build was stamped: 'git describe --tags --long' --
-# <nearest tag>-<commits since it>-g<short sha>. It says whether these bytes
-# ARE that release or work on top of it, on a machine with no git.
-SCRIPT_RELEASE="v1.1-2-g7390e8c"
 # The commit the stamped one sits on. SCRIPT_COMMIT itself is never pushed --
 # the amend replaces it -- so no other clone has it; its parent is always
 # there, and that is what proves a repository is this tool's own.
@@ -2758,16 +2754,10 @@ build_id() {
   echo "$_h"
 }
 
-# SCRIPT_VERSION names the release these bytes are BASED on -- only a release
-# commit sets it. Whether they ARE that release is git's own describe string,
-# printed verbatim. Git first (exact in a checkout), the stamp second (a
-# deployed copy has no git; it lags one release step, because stamping
-# happens before the tag exists).
-# The directory holding the REAL file, symlinks resolved. An installed link may
-# point into ANOTHER repo, so asking git from there answers about THAT
-# repo -- and once it has a tag of its own, this tool would report a stranger's
-# release as its own.
-_self_dir() {
+# The REAL file, symlinks resolved. An installed link may point into ANOTHER
+# repo, so asking git from there answers about THAT repo -- and would count a
+# stranger's commits as this tool's.
+_self_path() {
   _sd_p=$0
   while [ -L "$_sd_p" ]; do
     _sd_t=$(readlink "$_sd_p") || break
@@ -2776,43 +2766,44 @@ _self_dir() {
       *)  _sd_p=$(dirname "$_sd_p")/$_sd_t ;;
     esac
   done
-  (cd "$(dirname "$_sd_p")" 2>/dev/null && pwd -P)
+  _sd_d=$(cd "$(dirname "$_sd_p")" 2>/dev/null && pwd -P) && echo "$_sd_d/${_sd_p##*/}"
 }
+_self_dir() { _sd_f=$(_self_path) && dirname "$_sd_f"; }
 
+# SCRIPT_VERSION names the release these bytes are BASED on -- only a release
+# commit sets it, and 'my-rollout release' tags nothing, so the nearest tag lags
+# every release. Whether they ARE that release is counted from the RELEASE
+# COMMIT: the last commit that changed the SCRIPT_VERSION line. The count takes
+# this file's commits only -- the repository holds my-ocr.py too, whose commits
+# are not this tool's. Base, HEAD and count are printed verbatim. Git first
+# (exact in a checkout); a copy with no git prints its stamped commit and build
+# id only.
 do_version() {
   _bid="$(build_id)"
-  _vd="$(git -c safe.directory='*' -C "$(_self_dir)" describe --tags --long 2>/dev/null)"
-  # describe answers about WHERE this file sits, not about what it is: a copy
-  # dropped in a foreign repo gets THAT repo's tags (a deployment tree kept
-  # in git is one). The stamped PARENT is the
-  # proof -- a repo that does not have it is not this tool's repo. Not
-  # SCRIPT_COMMIT: that one only ever existed in the clone that stamped, so
-  # every other checkout of the real repo was taken for a foreign one.
+  _vf="$(_self_path)"; _vdir="${_vf%/*}"
+  # Count only in this tool's OWN repository: a copy dropped in a foreign repo,
+  # or in a mirror that holds many projects, would count THAT repo's history.
+  # The stamped PARENT is the proof -- a repo without it is not this tool's.
+  # Not SCRIPT_COMMIT first: the amend replaces it, so only the clone that
+  # stamped ever had it.
   _vproof="${SCRIPT_PARENT:-$SCRIPT_COMMIT}"
-  if [ -n "$_vd" ] && [ -n "$_vproof" ] \
-     && ! git -c safe.directory='*' -C "$(_self_dir)" cat-file -e "${_vproof}^{commit}" 2>/dev/null; then
-    _vd=""
+  _vbase=""; _vn=""
+  if [ -z "$_vproof" ] \
+     || git -c safe.directory='*' -C "$_vdir" cat-file -e "${_vproof}^{commit}" 2>/dev/null; then
+    _vbase="$(git -c safe.directory='*' -C "$_vdir" log -n 1 --format=%h -G '^SCRIPT_VERSION=' -- "$_vf" 2>/dev/null)"
+    [ -n "$_vbase" ] \
+      && _vn="$(git -c safe.directory='*' -C "$_vdir" rev-list --count "$_vbase..HEAD" -- "$_vf" 2>/dev/null)" \
+      && _vhead="$(git -c safe.directory='*' -C "$_vdir" rev-parse --short HEAD 2>/dev/null)"
   fi
-  # The stamp is a PAIR, written together: without SCRIPT_COMMIT there is no
-  # stamp to fall back to, and a lone SCRIPT_RELEASE would be a release claim
-  # nothing backs -- an unstamped file says so.
-  if [ -z "$_vd" ] && [ -n "$SCRIPT_COMMIT" ]; then _vd=$SCRIPT_RELEASE; fi
-  case "$_vd" in
-    *-*-g*)
-      _vtag="${_vd%-*-g*}"
-      _vn="${_vd%-g*}"; _vn="${_vn##*-}"
-      if [ "$_vn" = 0 ]; then
-        echo "$NAME $SCRIPT_VERSION ($_vd: the $_vtag tag, build $_bid)"
-      else
-        echo "$NAME $SCRIPT_VERSION+$_vn ($_vd: $_vn commit(s) past $_vtag, unreleased, build $_bid)"
-      fi ;;
-    *)
-      if [ -n "$SCRIPT_COMMIT" ]; then
-        echo "$NAME $SCRIPT_VERSION (commit $SCRIPT_COMMIT, build $_bid)"
-      else
-        echo "$NAME $SCRIPT_VERSION (build $_bid, unstamped)"
-      fi ;;
-  esac
+  if [ -n "$_vn" ] && [ "$_vn" = 0 ]; then
+    echo "$NAME $SCRIPT_VERSION ($_vbase: the $SCRIPT_VERSION release commit, build $_bid)"
+  elif [ -n "$_vn" ]; then
+    echo "$NAME $SCRIPT_VERSION+$_vn ($_vbase..$_vhead: $_vn commit(s) of $NAME past the $SCRIPT_VERSION release, unreleased, build $_bid)"
+  elif [ -n "$SCRIPT_COMMIT" ]; then
+    echo "$NAME $SCRIPT_VERSION (commit $SCRIPT_COMMIT, build $_bid)"
+  else
+    echo "$NAME $SCRIPT_VERSION (build $_bid, unstamped)"
+  fi
 }
 
 # --test-mail: ONE alert through send_alert(), the call the real STUCK alerts
@@ -2885,12 +2876,9 @@ do_stamp_version() {
     err 146 "--run-tests fails -- refusing to stamp a build that does not pass."
   fi
 
-  # git's own spelling, kept verbatim so it can be pasted back into git
-  _desc="$(git -c safe.directory='*' -C "$(_self_dir)" describe --tags --long 2>/dev/null)"
   _tmp="$0.stamp.$$"
   _par="$(git -C "$_dir" rev-parse --short HEAD~1 2>/dev/null)"   # "" for a first commit
   sed -e "s|^SCRIPT_COMMIT=\".*\"|SCRIPT_COMMIT=\"$_sha\"|" \
-      -e "s|^SCRIPT_RELEASE=\".*\"|SCRIPT_RELEASE=\"$_desc\"|" \
       -e "s|^SCRIPT_PARENT=\".*\"|SCRIPT_PARENT=\"$_par\"|" "$0" >"$_tmp" \
     || { rm -f "$_tmp"; err 147 "FAILED to rewrite SCRIPT_COMMIT."; }
   grep -q "^SCRIPT_COMMIT=\"$_sha\"" "$_tmp" \
@@ -2916,7 +2904,7 @@ do_stamp_version() {
   git -C "$_dir" add -- "$US" || err 150 "git add failed."
   git -C "$_dir" commit --amend --no-edit >/dev/null || err 151 "git commit --amend failed."
 
-  echo " >>> Stamped $US with commit $_sha, release ${_desc:-<no tag yet>} [$(build_id)]"
+  echo " >>> Stamped $US with commit $_sha [$(build_id)]"
   echo "    > the stamped sha lags HEAD by one: amending changes the sha. That is"
   echo "      expected; do not 'fix' it. The build id identifies these exact bytes."
   return 0
@@ -4904,7 +4892,7 @@ rt_version_clone() {
   _vc_head="$(git -C "$_vc/clone" rev-parse --short HEAD)"
   _vc_o="$("$_vc/clone/$US" --version 2>&1)"
   case "$_vc_o" in
-    *"v1.0-1-g$_vc_head"*) t_ok "--version in another clone names git's HEAD ($_vc_head), not the stamp";;
+    *"..$_vc_head: 1 commit(s)"*) t_ok "--version in another clone names git's HEAD ($_vc_head), not the stamp";;
     *) t_bad "--version in another clone names git's HEAD ($_vc_head), not the stamp" "got: $_vc_o";;
   esac
   (
@@ -4914,8 +4902,9 @@ rt_version_clone() {
   ) >/dev/null 2>&1
   _vc_o="$("$_vc/foreign/$US" --version 2>&1)"
   case "$_vc_o" in
-    *v9.9*) t_bad "--version in a FOREIGN repo does not report that repo's tag" "got: $_vc_o";;
-    *) t_ok "--version in a FOREIGN repo does not report that repo's tag";;
+    *v9.9*|*release*) t_bad "--version in a FOREIGN repo counts nothing of that repo -- its stamp only" "got: $_vc_o";;
+    *"(commit "*) t_ok "--version in a FOREIGN repo counts nothing of that repo -- its stamp only";;
+    *) t_bad "--version in a FOREIGN repo counts nothing of that repo -- its stamp only" "got: $_vc_o";;
   esac
   # the real stamp writes the parent, and refuses to install without it
   # shellcheck disable=SC2016  # matching literal source text
@@ -4925,6 +4914,45 @@ rt_version_clone() {
   else
     t_bad "stamp-version records SCRIPT_PARENT, and checks it landed" "do_stamp_version() does not"
   fi
+}
+
+# THE REAL CASE (2026-12-09, sh/my-appleRAID, the same code as here): after the
+# untagged v8.3 release and one commit, --version read 'v8.3+27 (v8.2-27-g6f0cfe9:
+# 27 commit(s) past v8.2 ...)' -- the number from the release, the count from the
+# last tag, because 'my-rollout release' tags nothing. Here: v8.2 tagged, a
+# commit, v8.3 released as my-rollout does (the number and SCRIPT_COMMIT in one
+# commit, no tag), then a commit of this file and one of another file -- the
+# repository holds my-ocr.py too, and its commits are not this tool's.
+rt_version_counts_from_the_release() {
+  _vr="$T_TMP/vrelease"; rm -rf "$_vr"; mkdir -p "$_vr"
+  sed -e 's|^SCRIPT_VERSION="[^"]*"|SCRIPT_VERSION="v8.2"|' -e 's|^SCRIPT_COMMIT="[^"]*"|SCRIPT_COMMIT=""|' \
+      -e 's|^SCRIPT_PARENT="[^"]*"|SCRIPT_PARENT=""|' "$0" >"$_vr/$US" && chmod +x "$_vr/$US"
+  (
+    cd "$_vr" && git init -q && git config user.email t@example.invalid \
+      && git config user.name t && git add -- "$US" && git commit -qm v8.2 && git tag v8.2 \
+      && echo "# work" >>"$US" && git commit -qam work \
+      && _vp="$(git rev-parse --short HEAD)" \
+      && sed -e 's|^SCRIPT_VERSION="[^"]*"|SCRIPT_VERSION="v8.3"|' \
+             -e "s|^SCRIPT_COMMIT=\"[^\"]*\"|SCRIPT_COMMIT=\"$_vp\"|" "$US" >"$US.tmp" \
+      && mv "$US.tmp" "$US" && chmod +x "$US" && git commit -qam "release v8.3"
+  ) >/dev/null 2>&1 || { t_bad "--version counts from the release commit: set-up" "could not build the test repo"; return; }
+  _vr_rel="$(git -C "$_vr" rev-parse --short HEAD)"
+  _vr_o="$("$_vr/$US" --version 2>&1)"
+  case "$_vr_o" in
+    *v8.2*) t_bad "--version at the untagged release commit names that release" "got: $_vr_o";;
+    "my-ocr-finereader v8.3 ($_vr_rel: the v8.3 release commit, build "*) t_ok "--version at the untagged release commit names that release";;
+    *) t_bad "--version at the untagged release commit names that release" "got: $_vr_o";;
+  esac
+  ( cd "$_vr" && echo "# fix" >>"$US" && git commit -qam fix \
+      && echo x >other && git add other && git commit -qm other ) >/dev/null 2>&1
+  _vr_head="$(git -C "$_vr" rev-parse --short HEAD)"
+  _vr_o="$("$_vr/$US" --version 2>&1)"
+  case "$_vr_o" in
+    *v8.2*) t_bad "--version one commit past the untagged release counts +1 from the release commit" "got: $_vr_o";;
+    "my-ocr-finereader v8.3+1 ($_vr_rel..$_vr_head: 1 commit(s) of my-ocr-finereader past the v8.3 release, unreleased, build "*)
+      t_ok "--version one commit past the untagged release counts +1 from the release commit";;
+    *) t_bad "--version one commit past the untagged release counts +1 from the release commit" "got: $_vr_o";;
+  esac
 }
 
 # The stamp runs the whole suite between its guards and its amend, and the repo
@@ -5627,41 +5655,19 @@ rt_concurrency_state() {
     "my-ocr-finereader v"*) t_ok "--version opens with the tool's name, whatever the file is called";;
     *) t_bad "--version opens with the tool's name, whatever the file is called" "got: $_v";;
   esac
-  # The number NAMES the release these bytes are based on; only a release
-  # commit sets it. Whether this build IS that release is what the describe
-  # string in '--version' says, so the check here is that the number still
-  # names the nearest tag.
-  # the REAL file's directory, as --version itself resolves it: run through an
-  # installed link, dirname "$0" is the link's folder -- another repo, with
-  # no tags -- and the check compared the tool's answer with a stranger's.
-  _vd="$(_self_dir)"
-  # ...and only in the tool's OWN repository, proven the way --version proves
-  # it (the stamped parent commit is in it): a copy in a mirror without its own
-  # .git -- a copy inside another repository -- otherwise compared the version
-  # with that repository's own tags and failed every run.
-  if ! git -C "$_vd" cat-file -e "${SCRIPT_PARENT:-$SCRIPT_COMMIT}^{commit}" 2>/dev/null; then
-    t_ok "version check skipped (not this tool's own repository -- its tags are not its releases)"
-  elif git -C "$_vd" rev-parse --git-dir >/dev/null 2>&1; then
-    _vnear="$(git -C "$_vd" describe --tags --abbrev=0 2>/dev/null)"
-    if [ -z "$_vnear" ]; then
-      t_ok "no release tag yet -- nothing for the version to name"
-    elif [ "$_vnear" = "$SCRIPT_VERSION" ]; then
-      t_ok "version $SCRIPT_VERSION names the release it is based on"
-    elif git -C "$_vd" diff HEAD~1 HEAD -- "$US" 2>/dev/null | grep -q "^+SCRIPT_VERSION=\"$SCRIPT_VERSION\""; then
-      # the RELEASE commit itself: it sets the number, and its tag can only
-      # follow the stamp -- which runs this suite first. Any later commit
-      # without the tag still fails below.
-      t_ok "version $SCRIPT_VERSION is set by this release commit -- its tag follows the stamp"
-    else
-      t_bad "version $SCRIPT_VERSION does not name the nearest tag $_vnear" \
-        "set SCRIPT_VERSION to $_vnear, or tag this release"
-    fi
-    case "$("$0" --version 2>/dev/null)" in
-      *unreleased*|*"the $_vnear tag"*) t_ok "--version says whether these bytes are that release";;
-      *) t_bad "--version says whether these bytes are that release" "got: $("$0" --version 2>/dev/null)";;
+  # Whether this build IS the release its number names is counted from the
+  # release commit (rt_version_counts_from_the_release pins how); in the tool's
+  # OWN repository, proven the way --version proves it (the stamped parent
+  # commit is in it), the line must say one or the other. The REAL file's
+  # directory, as --version resolves it: run through an installed link,
+  # dirname "$0" is the link's folder -- another repo.
+  if git -C "$(_self_dir)" cat-file -e "${SCRIPT_PARENT:-$SCRIPT_COMMIT}^{commit}" 2>/dev/null; then
+    case "$_v" in
+      *unreleased*|*"release commit"*) t_ok "--version says whether these bytes are that release";;
+      *) t_bad "--version says whether these bytes are that release" "got: $_v";;
     esac
   else
-    t_ok "version check skipped (not a git checkout)"
+    t_ok "version check skipped (not this tool's own repository -- its commits are not this tool's)"
   fi
 
   # A DECLARED input type must actually be usable: where no convert was
@@ -6246,6 +6252,7 @@ do_run_tests() {
     _rt proc_lookup_fails && rt_proc_lookup_fails
     _rt errflag_cleanup && rt_errflag_cleanup
     _rt version_clone && rt_version_clone
+    _rt version_counts_from_the_release && rt_version_counts_from_the_release
     _rt stamp_head_moved && rt_stamp_head_moved
     _rt stamp_staged_meanwhile && rt_stamp_staged_meanwhile
     _rt stamp_in_a_mirror && rt_stamp_in_a_mirror

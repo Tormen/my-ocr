@@ -83,7 +83,7 @@ misconfigured OCR -- cannot hide in the success total.
 my-ocr [OPTIONS] [FILES]    OCR them (the files from the command line, --file, else stdin)
 my-ocr status               is an OCR running, on which document; DEVONthink and its settings; HEALTH
 my-ocr reset [go]           clear what a killed run left: a mutex whose owner is gone, its work folder
-my-ocr --version            the version, git's describe string, a build id of these exact bytes
+my-ocr --version            the version, +N commits of my-ocr past its release commit, a build id
 my-ocr --run-tests [FILTER] the built-in tests (TAP); DEVONthink is a stub, nothing is OCRed
 my-ocr --test-mail          one alert (notification + mail) the way a STUCK alert goes
 ```
