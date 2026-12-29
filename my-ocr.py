@@ -470,6 +470,10 @@ def text_chars(tools: Dict[str, str], path: Path) -> int:
     return len("".join(r.stdout.split())) if r.returncode == 0 else 0
 
 
+# qpdf exit codes: 0 clean, 3 warnings only (not damage), anything else error
+_QPDF_OK: Final = (0, 3)
+
+
 def qpdf_check(tools: Dict[str, str], path: Path) -> int:
     """qpdf's exit code, which is GRADED: 0 clean, 3 warnings only, anything
     else real damage. qpdf walks every object and stream; pdfinfo reads only
@@ -603,7 +607,7 @@ def tag_producer(tools: Dict[str, str], path: Path, producer: str) -> str:
     work = path.with_name(f".{path.name}.my-ocr-tag.{os.getpid()}")
     js, new = work.with_suffix(".json"), work.with_suffix(".new")
     try:
-        if _run([tools["qpdf"], str(path), "--json-output", str(js)], timeout=300).returncode != 0:
+        if _run([tools["qpdf"], str(path), "--json-output", str(js)], timeout=300).returncode not in _QPDF_OK:
             return "qpdf could not read it as JSON"
         try:
             d = json.loads(js.read_text(encoding="utf-8"))
@@ -621,12 +625,12 @@ def tag_producer(tools: Dict[str, str], path: Path, producer: str) -> str:
             js.write_text(json.dumps(d), encoding="utf-8")
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             return "could not set /Producer in qpdf's JSON"
-        if _run([tools["qpdf"], str(path), f"--update-from-json={js}", str(new)], timeout=300).returncode != 0:
+        if _run([tools["qpdf"], str(path), f"--update-from-json={js}", str(new)], timeout=300).returncode not in _QPDF_OK:
             return "qpdf could not write the tagged copy"
         after = pdf_facts(tools, new)
         if after.pages != before:
             return f"the tagged copy has {after.pages if after.pages is not None else 'no readable'} page(s), not {before}"
-        if qpdf_check(tools, new) not in (0, 3):
+        if qpdf_check(tools, new) not in _QPDF_OK:
             return "the tagged copy does not survive qpdf --check"
         if producer not in after.producer:
             return f"the tagged copy reads Producer '{after.producer}'"
@@ -1883,6 +1887,38 @@ def t_tag_in_place(t: T) -> None:
             "a PDF with no /Info gets one")
 
 
+def t_qpdf_warnings_tagged(t: T) -> None:
+    """THE REAL CASE: a PDF whose qpdf check exits 3 (warnings only, here a
+    missing 'endobj' as seen in macOS-made PDFs 1.3). Both --json-output and
+    --update-from-json exit 3 while succeeding; tag_producer must accept rc 3
+    and still run its page/check/Producer proofs."""
+    tools = required_tools()
+
+    def missing_endobj(path: Path, text: str) -> Path:
+        raw = t_mkpdf(path, 1, "SomeScanner", text=text).read_bytes()
+        # Same length as b"endobj" so xref offsets stay exact and only 'expected endobj' fires
+        path.write_bytes(raw.replace(b"endobj", b"      ", 1))
+        t.check(qpdf_check(tools, path) == 3, f"fixture {path.name} triggers qpdf warning (rc 3): {qpdf_check(tools, path)}")
+        return path
+
+    # 1. OCRed result has a missing endobj: gets its text and its mark
+    doc = t_mkpdf(t.dir / "warn.pdf", 1, "SomeScanner", text="")
+    res = missing_endobj(t.dir / "res_warn.pdf", text="Hello OCR")
+    t.plan("ok " + str(res))
+    rc, out, errs = t.ocr(str(doc))
+    t.check(rc == 0 and "1 OCRed" in out, f"OCRed despite qpdf rc 3: rc {rc} {out}{errs}")
+    t.check(t.producer(doc) == PRODUCER_OCRED, f"got its Producer mark: {t.producer(doc)!r}")
+    t.check(text_chars(tools, doc) > 0, "got its text layer")
+    t.check(qpdf_check(tools, doc) in (0, 3), f"result survives qpdf --check: {qpdf_check(tools, doc)}")
+
+    # 2. no-text original itself has a missing endobj: kept and marked in place
+    notext = missing_endobj(t.dir / "notext_warn.pdf", text="")
+    t.plan("ok " + str(t_mkpdf(t.dir / "res_notext.pdf", 1, "", text="")))
+    rc, out, errs = t.ocr(str(notext))
+    t.check(rc == 0 and "1 with no text" in out, f"no-text marked despite qpdf rc 3: rc {rc} {out}{errs}")
+    t.check(t.producer(notext) == PRODUCER_NOTEXT, f"no-text got its mark: {t.producer(notext)!r}")
+
+
 def t_ocr_replaces_in_place(t: T) -> None:
     """The everyday path, as my-scan calls it."""
     doc = t_mkpdf(t.dir / "scan.pdf", 2, "SomeScanner", text="")
@@ -2498,7 +2534,7 @@ def t_err_codes_unique(t: T) -> None:
 
 
 TESTS: Final[List[Callable[[T], None]]] = [
-    t_verify_result, t_tag_in_place, t_ocr_replaces_in_place, t_preserves_metadata, t_image_becomes_pdf, t_refused_rolls_back,
+    t_verify_result, t_tag_in_place, t_qpdf_warnings_tagged, t_ocr_replaces_in_place, t_preserves_metadata, t_image_becomes_pdf, t_refused_rolls_back,
     t_no_text_keeps_original, t_engine_error_is_one_document, t_engine_unreachable_stops_untouched,
     t_no_addon_refuses_untouched,
     t_timeout_retry_resolves, t_timeout_twice_stops, t_original_never_absent, t_skips, t_stdin_only_when_no_names,
