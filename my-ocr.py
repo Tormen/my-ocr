@@ -7,7 +7,7 @@ to the Trash. `my-ocr --help` says how to drive it.
 One file, in this order:
   1. output, errors, config
   2. the PDF tools: facts, the result check, the Producer tag
-  3. DEVONthink
+  3. DEVONthink; the second reader (macOS)
   4. one document, one run, the mutex, alerts
   5. status, reset, the admin flags, main
   6. --run-tests
@@ -27,6 +27,7 @@ import fnmatch
 import getpass
 import hashlib
 import io
+import math
 import os
 import plistlib
 import re
@@ -44,8 +45,8 @@ from pathlib import Path
 from typing import IO, Callable, Dict, Final, List, Literal, NoReturn, Optional, Sequence, Tuple, cast
 
 SCRIPT_NAME: Final = "my-ocr"
-SCRIPT_VERSION: Final = "1.3"
-SCRIPT_COMMIT: Final = "a6e2bd3"
+SCRIPT_VERSION: Final = "1.4"
+SCRIPT_COMMIT: Final = "55cc274421"
 REPOSITORY: Final = "Tormen/my-ocr"      # whose tags --version may read as releases
 
 # The mark of a document that went through OCR. my-scan files a document only
@@ -55,7 +56,11 @@ REPOSITORY: Final = "Tormen/my-ocr"      # whose tags --version may read as rele
 # document OCRed before DEVONthink carries the same word.
 PRODUCER_TAG: Final = "FineReader"
 PRODUCER_OCRED: Final = f"{PRODUCER_TAG} (my-ocr: OCR by DEVONthink/ABBYY)"
-PRODUCER_NOTEXT: Final = f"{PRODUCER_TAG} (my-ocr: no text found -- original kept)"
+# The second reader's word: a marked document WITHOUT text that lacks it was
+# only ever seen by one reader, and is read again (judge).
+SECOND_READER: Final = "macOS"
+PRODUCER_BOTH: Final = f"{PRODUCER_TAG} (my-ocr: OCR by DEVONthink/ABBYY and {SECOND_READER})"
+PRODUCER_NOTEXT: Final = f"{PRODUCER_TAG} (my-ocr: no text found by DEVONthink/ABBYY nor {SECOND_READER} -- original kept)"
 
 # what `file --brief` starts with for a document my-ocr can OCR
 INPUT_TYPES: Final = ("PDF", "JPEG", "PNG", "TIFF")
@@ -419,10 +424,13 @@ def _tool(name: str) -> Optional[str]:
     return None
 
 
+PDF_TOOLS: Final = ("pdfinfo", "pdftotext", "pdftoppm", "qpdf")
+
+
 def required_tools() -> Dict[str, str]:
-    """pdfinfo, pdftotext, qpdf: a result nothing has checked never replaces an
+    """pdfinfo, pdftotext, pdftoppm, qpdf: a result nothing has checked never replaces an
     original, so a host without them refuses to start."""
-    found = {n: _tool(n) for n in ("pdfinfo", "pdftotext", "qpdf")}
+    found = {n: _tool(n) for n in PDF_TOOLS}
     missing = [n for n, p in found.items() if p is None]
     if missing:
         err("00014", f"{', '.join(missing)} not found -- every result is checked with them before it "
@@ -796,6 +804,330 @@ def engine_problem(a: Answer) -> str:
     return ""
 
 
+# --- 3. the second reader ----------------------------------------------------
+
+# ABBYY takes a label on a dark box, a business card or a photographed parcel
+# for a picture and finds no text in it; macOS reads them (Vision, on this Mac,
+# nothing leaves it). It also reads what a QR or bar code SAYS. So a page the
+# OCR found less than THIN_PAGE characters on is read again; a page of ordinary
+# text never is. 400, not 100: of a printed box the OCR made 174 characters,
+# nearly all mangled, where macOS read 900.
+THIN_PAGE: Final = 400
+READS_MORE: Final = 1.5             # how much more macOS must have read for its lines to be added
+READER_BATCH: Final = 8             # pages per osascript call
+READER_LONG_EDGE: Final = 4000      # pixels a page is rendered to: 340 dpi for A4
+
+# One argument per picture; one JSON object per picture comes back:
+#   lines  [text, 6 numbers]            the page turned the way most of it reads
+#   codes  [text or null, base64 of a QR code's raw bytes, its version, 6 numbers]
+# The 6 numbers are three corners (bottom left, bottom right, top left; 0..1,
+# from the bottom left of the page as it was TURNED: a page scanned lying on its
+# side gets its words as level lines, in reading order, not where the ink
+# stands -- pdftotext, and all that reads through it, breaks a line that runs
+# upwards into its words, last line first.
+_JS_READ: Final = '''\
+// my-ocr:read
+ObjC.import('Vision'); ObjC.import('Foundation')
+function corners(b) {
+  return [b.bottomLeft, b.bottomRight, b.topLeft].flatMap(p => [p.x, p.y])
+}
+function look(path, o, requests) {
+  const h = $.VNImageRequestHandler.alloc.initWithURLOrientationOptions($.NSURL.fileURLWithPath(path), o, $())
+  const e = Ref()
+  if (!h.performRequestsError($(requests), e)) throw new Error('macOS could not read the page: ' + ObjC.unwrap(e[0].localizedDescription))
+}
+function run(argv) {
+  return JSON.stringify(argv.map(path => {
+    let lines = [], most = 0, best = 1
+    for (const o of [1, 3, 6, 8]) {
+      const t = $.VNRecognizeTextRequest.alloc.init
+      t.recognitionLevel = 0
+      t.usesLanguageCorrection = true
+      t.automaticallyDetectsLanguage = true
+      look(path, o, [t])
+      const found = []
+      for (let i = 0; i < t.results.count; i++) {
+        const c = t.results.objectAtIndex(i).topCandidates(1).objectAtIndex(0)
+        if (c.confidence >= 0.5) found.push([ObjC.unwrap(c.string), ...corners(t.results.objectAtIndex(i))])
+      }
+      const n = found.reduce((a, l) => a + l[0].replace(/\\s/g, '').length * (l[3] - l[1] > Math.abs(l[4] - l[2]) ? 1 : 0.5), 0)
+      if (n > most) { most = n; lines = found; best = o }
+    }
+    const b = $.VNDetectBarcodesRequest.alloc.init
+    look(path, best, [b])
+    const codes = []
+    for (let i = 0; i < b.results.count; i++) {
+      const c = b.results.objectAtIndex(i)
+      let raw = '', version = 0
+      if (ObjC.unwrap(c.symbology) === 'VNBarcodeSymbologyQR') {
+        try {
+          raw = ObjC.unwrap(c.payloadData.base64EncodedStringWithOptions(0))
+          version = Number(c.barcodeDescriptor.symbolVersion)
+        } catch (e) { raw = '' }
+      }
+      const text = ObjC.unwrap(c.payloadStringValue)
+      codes.push([text === undefined ? null : text, raw, version, ...corners(c)])
+    }
+    return {lines, codes}
+  }))
+}
+'''
+
+
+@dataclass(frozen=True)
+class Words:
+    """One line of text and where it stands: bottom left, bottom right and top
+    left corner, 0..1 from the bottom left of the page as it reads."""
+
+    text: str
+    at: Tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class PageRead:
+    """What macOS read on one page: its lines, and what its codes say."""
+
+    lines: Tuple[Words, ...]
+    codes: Tuple[Words, ...]
+
+
+def qr_bytes(raw: bytes, version: int) -> bytes:
+    """What a QR code says, from its raw bit stream -- for a code whose bytes
+    are no UTF-8: macOS gives no text for one (a parcel label of 219 bytes,
+    0xFF between its fields, umlauts in the PC's old code page). Segments of
+    digits, of capitals and of bytes; anything else ends it."""
+    bits = "".join(f"{b:08b}" for b in raw)
+    size = 0 if version < 10 else 1 if version < 27 else 2
+    capitals = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+    out, at = b"", 0
+
+    def take(n: int) -> int:
+        nonlocal at
+        at += n
+        return int(bits[at - n:at].ljust(n, "0") or "0", 2)
+
+    while at + 4 <= len(bits):
+        mode = take(4)
+        if mode == 1:
+            n = take((10, 12, 14)[size])
+            while n > 0 and at < len(bits):
+                k = min(n, 3)
+                out += str(take((4, 7, 10)[k - 1])).zfill(k).encode()
+                n -= k
+        elif mode == 2:
+            n = take((9, 11, 13)[size])
+            while n > 0 and at < len(bits):
+                v = take(11 if n > 1 else 6)
+                pair = (v // 45, v % 45) if n > 1 else (v,)
+                out += "".join(capitals[i % 45] for i in pair).encode()
+                n -= 2
+        elif mode == 4:
+            n = min(take((8, 16, 16)[size]), (len(bits) - at) // 8)
+            out += bytes(take(8) for _ in range(n))
+        else:
+            break
+    return out
+
+
+def code_text(text: Optional[str], data: bytes) -> str:
+    """What a code says, as words -- "" when it says nothing a person reads (a
+    stamp's or a parcel service's own data), or fewer than 4 characters."""
+    if text is not None and not re.search(r"[\x00-\x08\x0e-\x1f\x7f-\x9f\ufffd]", text):
+        said = " ".join(text.split())
+        return said if len(said) >= 4 else ""
+    if text is not None:
+        data = text.encode("latin-1", "replace")
+    if not data or sum(32 <= b < 127 for b in data) < 0.6 * len(data):
+        return ""
+    words: List[str] = []
+    for part in re.findall(rb"[\x20-\x7e\x80-\xa5\xc0-\xfe]{3,}", data):
+        field_ = part.decode("cp437" if re.search(rb"[\x80-\x9f]", part) else "latin-1").strip()
+        if len(re.findall(r"\w", field_)) >= 3 and sum(c < "\x7f" for c in field_) >= 0.7 * len(field_):
+            words.append(field_)
+    return " ".join(words)
+
+
+def read_pictures(pictures: Sequence[Path]) -> List[PageRead]:
+    """macOS's reading of each picture. Raises ValueError with the reason."""
+    import base64
+    import json
+    try:
+        r = subprocess.run([EXT.osascript, "-l", "JavaScript", "-", *map(str, pictures)], input=_JS_READ,
+                           capture_output=True, text=True, errors="replace", timeout=60 + 30 * len(pictures))
+    except subprocess.TimeoutExpired as e:
+        raise ValueError(f"macOS did not finish reading in {e.timeout:.0f}s") from e
+    if r.returncode != 0:
+        raise ValueError((r.stderr.strip() or "osascript gave no reason").splitlines()[-1] + f" [rc {r.returncode}]")
+    out: List[PageRead] = []
+    try:
+        for page in json.loads(r.stdout):
+            lines = tuple(Words(str(ln[0]), tuple(float(v) for v in ln[1:7])) for ln in page["lines"])
+            codes: Dict[str, Words] = {}
+            for text, raw, version, *at in page["codes"]:
+                said = code_text(text, b"" if text is not None else qr_bytes(base64.b64decode(raw), int(version)))
+                if said:
+                    codes.setdefault(said, Words(said, tuple(float(v) for v in at)))
+            out.append(PageRead(lines, tuple(codes.values())))
+    except (KeyError, TypeError, IndexError) as e:
+        raise ValueError(f"macOS's answer is not understood ({type(e).__name__})") from e
+    if len(out) != len(pictures):
+        raise ValueError(f"macOS answered for {len(out)} page(s), not {len(pictures)}")
+    return out
+
+
+def words_pdf(pages: Sequence[Tuple[Tuple[int, int], Sequence[Words]]]) -> bytes:
+    """A PDF of INVISIBLE text (render mode 3), one page per (width, height)
+    and its words, each on its place: laid over the pages it was read from, it
+    makes them searchable and changes nothing that is seen.
+
+    Whoever reads the text back (pdftotext, a search) goes by where each letter
+    stands, so two things are bent for them: a line runs along the page's edge
+    even where the paper lay askew -- a tilted one comes back as single letters
+    -- and its letters are never closer than a third of their size: closer ones
+    count as printed twice, and "MÜLLER" came back as "MÜL ER"."""
+    objs: List[bytes] = [
+        b"", b"",       # the catalogue and the page tree, once the pages are known
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /Helvetica /Encoding /Identity-H "
+        b"/DescendantFonts [4 0 R] /ToUnicode 6 0 R >>",
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Helvetica /CIDToGIDMap /Identity /DW 500 "
+        b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 5 0 R >>",
+        b"<< /Type /FontDescriptor /FontName /Helvetica /Flags 4 /FontBBox [0 0 500 1000] /ItalicAngle 0 "
+        b"/Ascent 800 /Descent -200 /CapHeight 800 /StemV 80 >>",
+    ]
+
+    def stream(data: bytes) -> bytes:
+        return b"<< /Length %d >>\nstream\n" % len(data) + data + b"\nendstream"
+
+    # a character's code IS its Unicode number, block by block of 256
+    blocks = [b"<%02X00> <%02XFF> <%02X00>" % (i, i, i) for i in range(256)]
+    groups = [blocks[i:i + 64] for i in range(0, 256, 64)]
+    objs.append(stream(b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap "
+                       b"/CMapName /my-ocr def /CMapType 2 def "
+                       b"1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+                       + b"\n".join(b"%d beginbfrange\n" % len(g) + b"\n".join(g) + b"\nendbfrange" for g in groups)
+                       + b"\nendcmap end end"))
+    kids: List[int] = []
+    for (w, h), words in pages:
+        draw = [b"BT 3 Tr"]
+        for one in words:
+            text = "".join(c if " " <= c <= "\uffff" and not "\ud800" <= c <= "\udfff" else " " for c in one.text)
+            x0, y0, x1, y1, x2, y2 = (v * (w, h)[i % 2] for i, v in enumerate(one.at))
+            long_, high = ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5, ((x2 - x0) ** 2 + (y2 - y0) ** 2) ** 0.5
+            if not text.strip() or long_ < 1 or high < 1:
+                continue
+            turn = math.atan2(y1 - y0, x1 - x0)
+            straight = round(turn / (math.pi / 2)) * (math.pi / 2)
+            c, s = round(math.cos(straight)), round(math.sin(straight))
+            size = min(high * math.cos(turn - straight), 3 * long_ / len(text))
+            # from the box's middle: half the line back, a third of a letter down
+            x = (x1 + x2) / 2 - c * long_ / 2 + s * 0.3 * size
+            y = (y1 + y2) / 2 - s * long_ / 2 - c * 0.3 * size
+            draw.append(b"/F %.2f Tf %.2f Tz %d %d %d %d %.2f %.2f Tm <%s> Tj" % (
+                size, 100 * long_ / (0.5 * size * len(text)), c, s, -s, c, x, y,
+                text.encode("utf-16-be").hex().encode()))
+        objs.append(stream(b"\n".join([*draw, b"ET"])))
+        objs.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Contents %d 0 R "
+                    b"/Resources << /Font << /F 3 0 R >> >> >>" % (w, h, len(objs)))
+        kids.append(len(objs))
+    objs[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    objs[1] = b"<< /Type /Pages /Kids [%s] /Count %d >>" % (b" ".join(b"%d 0 R" % k for k in kids), len(kids))
+    out = b"%PDF-1.5\n"
+    offsets: List[int] = []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+    return (out + b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1) + b"".join(b"%010d 00000 n \n" % o for o in offsets)
+            + b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, len(out)))
+
+
+def in_rows(code: Words) -> List[Words]:
+    """What a code says, as rows of at most 60 characters on the code's own
+    place -- one row of 200 would be too narrow to be read back."""
+    import textwrap
+    rows = textwrap.wrap(code.text, 60)
+    x0, y0, x1, y1, x2, y2 = code.at
+    out: List[Words] = []
+    for k, row in enumerate(rows):
+        lo, hi = 1 - (k + 1) / len(rows), 1 - k / len(rows)
+        out.append(Words(row, (x0 + (x2 - x0) * lo, y0 + (y2 - y0) * lo, x1 + (x2 - x0) * lo, y1 + (y2 - y0) * lo,
+                               x0 + (x2 - x0) * hi, y0 + (y2 - y0) * hi)))
+    return out
+
+
+@dataclass(frozen=True)
+class Second:
+    """What the second reader did: the document with its words (None: it found
+    nothing to add), and that in words -- or why it could not read."""
+
+    made: Optional[Path] = None
+    said: str = ""
+
+
+def page_chars(tools: Dict[str, str], doc: Path) -> List[int]:
+    """How many characters of text each page holds; [] when nothing says."""
+    r = _run([tools["pdftotext"], str(doc), "-"])
+    count = pdf_facts(tools, doc).pages
+    if r.returncode != 0 or count is None:
+        return []
+    have = [len("".join(p.split())) for p in r.stdout.split("\f")]
+    return (have + [0] * count)[:count]
+
+
+def second_reader(tools: Dict[str, str], doc: Path, wd: Path) -> Second:
+    """Read the pages of `doc` that hold (almost) no text once more, with
+    macOS, and lay what it found over them, invisible. `doc` itself is never
+    written. The OCR's result stands whatever happens here: a failure is said,
+    and the document goes on without the second reading."""
+    have = page_chars(tools, doc)
+    if not have:
+        return Second(said="macOS did not read it again: its text cannot be looked at")
+    thin = [n for n, chars in enumerate(have, 1) if chars < THIN_PAGE]
+    layer: List[Tuple[Tuple[int, int], Sequence[Words]]] = []
+    pages: List[int] = []
+    lines = codes = 0
+    try:
+        for k in range(0, len(thin), READER_BATCH):
+            pictures: List[Path] = []
+            for n in thin[k:k + READER_BATCH]:
+                stem = wd / f"page{n}"         # a .ppm, not PNG: 0.5 s a page instead of 6
+                if _run([tools["pdftoppm"], "-q", "-cropbox", "-f", str(n), "-l", str(n), "-singlefile", "-scale-to",
+                         str(READER_LONG_EDGE), str(doc), str(stem)], timeout=300).returncode != 0:
+                    raise ValueError(f"page {n} cannot be drawn")
+                pictures.append(stem.with_suffix(".ppm"))
+            for n, picture, page in zip(thin[k:k + READER_BATCH], pictures, read_pictures(pictures)):
+                with picture.open("rb") as f:       # "P6", then "<width> <height>"
+                    wide, high = [f.readline(), f.readline()][1].split()
+                picture.unlink()
+                # what the OCR read stays; macOS's lines are added only when it read clearly more
+                more = sum(len("".join(w.text.split())) for w in page.lines) > READS_MORE * have[n - 1]
+                words = [w for w in (page.lines if more else ()) if sum(ch.isalnum() for ch in w.text) >= 2]
+                words += [row for c in page.codes for row in in_rows(c)]
+                if sum(ch.isalnum() for w in words for ch in w.text) < 3:
+                    continue
+                lines += len(page.lines) if more else 0
+                codes += len(page.codes)
+                pages.append(n)
+                layer.append(((int(wide), int(high)), words))
+        if not pages:
+            return Second()
+        over, new = wd / "words.pdf", wd / "read.pdf"
+        over.write_bytes(words_pdf(layer))
+        rc = _run([tools["qpdf"], str(doc), "--overlay", str(over), f"--to={','.join(map(str, pages))}", "--from=1-z", "--",
+                   str(new)], timeout=300).returncode
+        if rc not in _QPDF_OK:
+            raise ValueError(f"qpdf could not add its text (exit {rc})")
+        v = verify_result(tools, new, len(have))
+        if not v.usable or text_chars(tools, new) <= sum(have):
+            raise ValueError(f"the document with its text is not usable: {v.why or 'the text cannot be read back'}")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return Second(said=f"macOS could not read it again: {e}")
+    found = " and ".join(f"{n} {what}{'' if n == 1 else 's'}" for n, what in ((lines, "line"), (codes, "code")) if n)
+    return Second(new, f"macOS read {found} the OCR had missed, on page{'' if len(pages) == 1 else 's'} "
+                       f"{', '.join(map(str, pages[:10]))}{', ...' if len(pages) > 10 else ''}")
+
+
+# --- 3. DEVONthink's settings ------------------------------------------------
+
 def dt_settings() -> Dict[str, str]:
     """DEVONthink's OCR settings as my-ocr depends on them, read from its
     preferences -- never by starting it. A box DEVONthink leaves at its default
@@ -1018,10 +1350,16 @@ def ocr_one(run: Run, original: Path, kind: str, pages_in: Optional[int]) -> Don
     wd = run.work / str(run.n)
     out = wd / "out"
     out.mkdir(parents=True)
-    copy = wd / ("in." + ("pdf" if kind == "PDF" else original.suffix.lower().lstrip(".") or kind.lower()))
+    copy = wd / (f"my-ocr-{os.getpid()}-{run.n}." + ("pdf" if kind == "PDF" else original.suffix.lower().lstrip(".") or kind.lower()))
     shutil.copyfile(str(original), str(copy))
 
     a = ask_devonthink(run, copy, out)
+    # DEVONthink puts its own copy of the copy into the Trash, twice a document:
+    # scratch, not the user's (no right to list the Trash: they stay there)
+    with contextlib.suppress(OSError):
+        for left in EXT.trash_dir.iterdir():
+            if left.name.startswith((copy.stem + ".", copy.stem + " ")):
+                left.unlink()
     if a.timed_out:
         where = quarantine(run.s, original)
         raise StopRun("00016", f"'{original.name}' defeated DEVONthink twice -- {where}. {a.text}")
@@ -1053,16 +1391,34 @@ def ocr_one(run: Run, original: Path, kind: str, pages_in: Optional[int]) -> Don
         return Done("refused", original, f"{v.why} -- the original was NOT replaced, {where}; "
                                          f"the result {'went to the Trash' if trashed else 'stays in ' + str(result)}")
 
+    # A document with little text on EVERY page is a picture -- a box, a card, a
+    # photograph: its pages stay the original's own, as the OCR's copy may be
+    # grey and coarse (6.6 MB became 0.3), and macOS's words go over them --
+    # unless the OCR read more.
+    read = page_chars(run.tools, result)
+    picture = kind == "PDF" and max(read, default=0) < THIN_PAGE
+    second = second_reader(run.tools, copy if picture else result, wd)
+    if picture and second.made is not None and text_chars(run.tools, second.made) < sum(read):
+        second = second_reader(run.tools, result, wd)
+    if second.said:
+        OUT.msg(f"    > {second.said} ('{original.name}')")
+    if second.made is not None:
+        result, v = second.made, dataclasses.replace(v, no_text=False)
+    elif second.said and v.no_text:
+        # only one reader has seen it: no mark says otherwise, the next run tries again
+        return Done("failed", original, f"the OCR found no text, and {second.said} -- {quarantine(run.s, original)}")
+
     if v.no_text and kind == "PDF":
-        # nothing to recognise: the DOCUMENT is the original, the OCR output is
-        # strictly worse -- tag the original so no later run OCRs it again
+        # nothing to recognise for either: tag the original so no later run
+        # OCRs it again
         why = tag_producer(run.tools, original, PRODUCER_NOTEXT)
         if not why:
             trash(result, spoil)
-            return Done("notext", original, "no text to find -- the original was kept and marked as done")
+            return Done("notext", original, "neither the OCR nor macOS finds text -- the original was kept and marked as done")
         OUT.msg(f"    > could not mark the original ({why}) -- keeping the OCR result instead")
 
-    why = tag_producer(run.tools, result, PRODUCER_OCRED)
+    why = tag_producer(run.tools, result, PRODUCER_NOTEXT if v.no_text else PRODUCER_OCRED if second.made is None
+                       else PRODUCER_BOTH)
     if why:
         trashed = trash(result, spoil)
         where = quarantine(run.s, original)
@@ -1077,7 +1433,7 @@ def ocr_one(run: Run, original: Path, kind: str, pages_in: Optional[int]) -> Don
     if why:
         return Done("failed", original, f"the result could not be put in place: {why}")
     return Done("notext" if v.no_text else "ocred", target,
-                "no text to find -- filed as OCRed" if v.no_text else "")
+                "neither the OCR nor macOS finds text -- filed as OCRed" if v.no_text else "")
 
 
 # --- 4. the inputs ----------------------------------------------------------
@@ -1120,8 +1476,9 @@ def judge(s: Settings, tools: Dict[str, str], given: str, seen: Dict[str, str], 
         if re.search(r"___encrypted\.pdf$", p.name, re.IGNORECASE):
             return Item(given, p, skip="encrypted-named")
         return Item(given, p, skip="encrypted")
-    # CONTAINS, not equals: "FineReader (my-ocr: ...)" is already done too
-    if PRODUCER_TAG in f.producer and not force:
+    # CONTAINS, not equals: "FineReader (my-ocr: ...)" is already done too --
+    # but a document without any text only once BOTH readers have seen it
+    if PRODUCER_TAG in f.producer and not force and (SECOND_READER in f.producer or text_chars(tools, p) > 0):
         return Item(given, p, skip="already", detail=f.producer)
     return Item(given, p, kind="PDF", pages=f.pages)
 
@@ -1363,9 +1720,9 @@ def cmd_status(s: Settings) -> int:
     # what my-ocr takes, as `file --brief` names it -- my-scan reads this line
     # instead of keeping a list of its own, and takes nothing without it
     OUT.result(f"TYPES     {', '.join(INPUT_TYPES)}")
-    tools = {n: _tool(n) for n in ("pdfinfo", "pdftotext", "qpdf")}
+    tools = {n: _tool(n) for n in PDF_TOOLS}
     missing = [n for n, p in tools.items() if p is None]
-    OUT.result("TOOLS     " + (f"MISSING {', '.join(missing)} -- brew install poppler qpdf" if missing else "pdfinfo, pdftotext, qpdf"))
+    OUT.result("TOOLS     " + (f"MISSING {', '.join(missing)} -- brew install poppler qpdf" if missing else ", ".join(PDF_TOOLS)))
     stale = stale_work(s)
     OUT.result("HEALTH    " + (f"ATTENTION -- {len(stale)} work folder(s) of runs that are gone -- '{SCRIPT_NAME} reset go'"
                                if stale else "ok") + f"   [work folders of gone runs {len(stale)}]")
@@ -1483,17 +1840,24 @@ by the searchable PDF -- a picture by a PDF of the same name -- and the
 original goes to the Trash. Nothing is replaced before the result has passed
 the check: it parses, kept every page, qpdf calls it sound.
 
+A page on which that OCR finds little or no text -- a label on a dark box, a
+photographed parcel, a QR code -- is read again by macOS itself, on this Mac:
+its text, and what its QR and bar codes say, are laid over the page unseen.
+A PDF with little text on every page -- a picture -- keeps its own pages.
+
 <FILE>s come from the command line and --file; from stdin only when neither
 names any. Skipped, and left where they are: documents already OCRed (their
-PDF Producer contains "{PRODUCER_TAG}"), encrypted ones (listed), names
+PDF Producer contains "{PRODUCER_TAG}"; one without any text is read again
+until macOS has seen it, too), encrypted ones (listed), names
 matching NO_OCR_FILENAME_PATTERNS, folders, other file types.
 
 The outcome of each document:
   OCRed     the searchable PDF is in its place
-  no text   nothing to recognise (a photograph, a blank page): a PDF original
-            is KEPT and marked as done, so no later run OCRs it again
+  no text   neither reader finds any (a photograph, a blank page): a PDF
+            original is KEPT and marked as done, so no later run OCRs it again
   REFUSED   the result failed the check -- the original was NOT replaced
-  FAILED    DEVONthink could not OCR it
+  FAILED    DEVONthink could not OCR it -- or it found no text and macOS could
+            not read the pages again
 REFUSED and FAILED documents move to MOVE_FAILED_TO / --move-failed-to when
 one is set, and otherwise stay where they are. One OCR runs at a time: a
 second run waits for its turn. DEVONthink gets OCR_TIMEOUT seconds per
@@ -1753,17 +2117,25 @@ def t_mkpdf(path: Path, pages: int, producer: str, text: str = "Hello OCR") -> P
 
 # The stub osascript: reads the script on stdin, answers by its first line.
 # For OCR it takes the next line of <dir>/engine.plan:
-#   ok <file>       export <file> (as DEVONthink would: the record's name, "in.pdf")
+#   ok <file>       export <file> (as DEVONthink would: under the record's name)
 #   err <n> <text>  answer ERR <n> <text>
 #   hang            sleep long (my-ocr's timeout fires)
-# and records every call in <dir>/engine.calls.
+# For the second reader it prints <dir>/reader.plan (its JSON), "fail" fails,
+# without one it read nothing. Every call is recorded in <dir>/engine.calls.
 _T_ENGINE: Final = r'''#!/usr/bin/env python3
 import os, shutil, sys, time
 d = os.environ["MY_OCR_T_DIR"]
 script = sys.stdin.read()
 op = script.splitlines()[0].split(":")[-1]
+args = sys.argv[sys.argv.index("-") + 1:]
 with open(os.path.join(d, "engine.calls"), "a") as f:
-    f.write(op + " " + " ".join(sys.argv[2:]) + "\n")
+    f.write(op + " " + " ".join(args) + "\n")
+if op == "read":
+    told = os.path.join(d, "reader.plan")
+    plan = open(told).read() if os.path.exists(told) else ""
+    if plan == "fail":
+        sys.exit("execution error: no such luck")
+    print(plan or "[" + ",".join(['{"lines":[],"codes":[]}'] * len(args)) + "]"); sys.exit(0)
 if op != "ocr":
     print("OK\t0"); sys.exit(0)
 plan = os.path.join(d, "engine.plan")
@@ -1776,9 +2148,12 @@ if word == "hang":
 if word == "err":
     n, _, text = arg.partition(" ")
     print("ERR\t" + n + "\t" + text); sys.exit(0)
-src = arg or sys.argv[2]
-dst = os.path.join(sys.argv[3], "in.pdf")
+src = arg or args[0]
+stem = os.path.splitext(os.path.basename(args[0]))[0]
+dst = os.path.join(args[1], stem + ".pdf")
 shutil.copyfile(src, dst)
+for left in (stem + ".pdf", stem + ".pdf 00-08-01-147.pdf"):      # as DEVONthink leaves them
+    shutil.copyfile(src, os.path.join(d, "Trash", left))
 print("OK\t" + dst + "\tUUID-1\tdeleted")
 '''
 
@@ -2052,7 +2427,7 @@ def t_image_becomes_pdf(t: T) -> None:
     rc, out, errs = t.ocr(str(img))
     t.check(rc == 0 and (t.dir / "photo.pdf").is_file() and not img.exists(), f"photo.png -> photo.pdf: {out}{errs}")
     t.check(t.trashed() == ["photo.png"], f"the picture is in the Trash: {t.trashed()}")
-    t.check(t.calls("engine")[1].split()[1].endswith("/in.png"), f"DEVONthink got it as a picture: {t.calls('engine')}")
+    t.check(t.calls("engine")[1].split()[1].endswith("-1.png"), f"DEVONthink got it as a picture: {t.calls('engine')}")
     t_mkpng(img)
     t.plan("ok " + str(t_mkpdf(t.dir / "res.pdf", 1, "")))
     rc, out, errs = t.ocr(str(img))
@@ -2081,8 +2456,149 @@ def t_no_text_keeps_original(t: T) -> None:
     t.check(rc == 0 and t.producer(doc) == PRODUCER_NOTEXT, f"the original is kept and marked: {t.producer(doc)!r} {errs}")
     t.check("1 with no text" in out, f"reported on its own: {out}")
     rc, out, _ = t.ocr(str(doc))
-    t.check(rc == 0 and "1 already OCRed" in out and len(t.calls("engine")) == 2,
+    t.check(rc == 0 and "1 already OCRed" in out and [c.split()[0] for c in t.calls("engine")] == ["sweep", "ocr", "read"],
             f"a marked original is never OCRed again: {out} {t.calls('engine')}")
+
+
+_FLAT: Final = [0.1, 0.5, 0.6, 0.5, 0.1, 0.55]        # a line's three corners, level
+
+
+def t_second_reader_adds_what_was_missed(t: T) -> None:
+    """A label on a dark box: the OCR finds nothing, macOS reads it, and its
+    code. The words go over the ORIGINAL, which goes to the Trash."""
+    import json
+    doc = t_mkpdf(t.dir / "box.pdf", 2, "SomeScanner", text="")
+    before = doc.read_bytes()
+    t.plan("ok " + str(t_mkpdf(t.dir / "res.pdf", 2, "", text="")))
+    (t.dir / "reader.plan").write_text(json.dumps([
+        {"lines": [], "codes": []},
+        {"lines": [["Portable Speaker", *_FLAT]], "codes": [["https://example.org/setup", "", 0, .1, .1, .3, .1, .1, .3]]}]),
+        encoding="utf-8")
+    rc, out, errs = t.ocr(str(doc))
+    text = _run(["pdftotext", str(doc), "-"]).stdout.split("\f")
+    t.check(rc == 0 and "1 OCRed" in out, f"counts as OCRed: {out}{errs}")
+    t.check("macOS read 1 line and 1 code the OCR had missed, on page 2" in out, f"said: {out}")
+    t.check(text[0].strip() == "" and "Portable Speaker" in text[1] and "https://example.org/setup" in text[1],
+            f"on its own page: {text}")
+    t.check(t.producer(doc) == PRODUCER_BOTH and t.pages(doc) == 2, f"marked: {t.producer(doc)!r}")
+    t.check(t.trashed() == ["box.pdf"] and (t.dir / "Trash" / "box.pdf").read_bytes() == before, f"Trash: {t.trashed()}")
+
+
+def t_second_reader_only_for_thin_pages(t: T) -> None:
+    """A page of ordinary text is never read twice; where the OCR read as much
+    as macOS, only the code's words are added."""
+    import json
+    full = t_mkpdf(t.dir / "letter.pdf", 1, "S", text="")
+    (t.dir / "r1.pdf").write_bytes(words_pdf([((3000, 2000), [Words("words " * 90, (.1, .5, .9, .5, .1, .55))])]))
+    t.plan("ok " + str(t.dir / "r1.pdf"))
+    t.ocr(str(full))
+    t.check([c.split()[0] for c in t.calls("engine")] == ["sweep", "ocr"], f"not asked: {t.calls('engine')}")
+    label = t_mkpdf(t.dir / "label.pdf", 1, "S", text="")
+    t.plan("ok " + str(t_mkpdf(t.dir / "r2.pdf", 1, "", text="Parcel QR Code")))
+    (t.dir / "reader.plan").write_text(json.dumps([
+        {"lines": [["Parcel QR Code", *_FLAT]], "codes": [["number 4711 for Jane Doe", "", 0, .1, .1, .3, .1, .1, .3]]}]),
+        encoding="utf-8")
+    t.ocr(str(label))
+    text = " ".join(_run(["pdftotext", str(label), "-"]).stdout.split())
+    t.check(text.count("Parcel") == 1 and "number 4711 for Jane Doe" in text, f"only the code is new: {text!r}")
+
+
+def t_a_picture_keeps_its_pages(t: T) -> None:
+    """The real case: of a dark printed box the OCR made a grey copy a
+    twentieth of its size, with mangled words. macOS read more: its words go
+    over the original's own pages, the grey copy goes."""
+    import json
+    for name, mangled, seen, kept in (("box.pdf", "MAX PA Dor Groy", "Portable Speaker, Dark Grey", False),
+                                      ("card.pdf", "Jane Doe, 1 Road", "lane D0e", True)):
+        doc = t_mkpdf(t.dir / name, 1, "S", text="")
+        t.plan("ok " + str(t_mkpdf(t.dir / "res.pdf", 1, "", text=mangled)))
+        (t.dir / "reader.plan").write_text(json.dumps([{"lines": [[seen, *_FLAT]], "codes": []}]),
+                                           encoding="utf-8")
+        rc, out, errs = t.ocr(str(doc))
+        text = " ".join(_run(["pdftotext", str(doc), "-"]).stdout.split())
+        t.check(rc == 0 and (mangled[:8] in text) == kept, f"{name}: the OCR's copy {'stays' if kept else 'goes'}: {text!r} {out}{errs}")
+        t.check((seen in text) == (not kept), f"{name}: macOS's words only where it read more: {text!r}")
+
+
+def t_marked_without_text_is_read_again(t: T) -> None:
+    """The real case: a scan an earlier OCR had marked as done and found
+    nothing on was skipped as "no text" -- and its label was easy to read."""
+    import json
+    doc = t_mkpdf(t.dir / "old.pdf", 1, "ABBYY FineReader PDF 15", text="")
+    t.plan("ok " + str(t_mkpdf(t.dir / "res.pdf", 1, "", text="")))
+    (t.dir / "reader.plan").write_text(json.dumps([{"lines": [["Portable Speaker", *_FLAT]], "codes": []}]), encoding="utf-8")
+    rc, out, errs = t.ocr(str(doc))
+    t.check(rc == 0 and "1 OCRed" in out and t.producer(doc) == PRODUCER_BOTH, f"read again: {out}{errs}")
+    rc, out, _ = t.ocr(str(doc), str(t_mkpdf(t.dir / "text.pdf", 1, "ABBYY FineReader PDF 15")))
+    t.check("2 already OCRed" in out, f"with a text, by whichever reader, it is done: {out}")
+
+
+def t_second_reader_fails(t: T) -> None:
+    """The OCR's text stands without the second reader; with no text at all
+    nothing is marked as seen by both."""
+    a = t_mkpdf(t.dir / "a.pdf", 1, "S", text="")
+    b = t_mkpdf(t.dir / "b.pdf", 1, "S", text="")
+    t.plan("ok " + str(t_mkpdf(t.dir / "r1.pdf", 1, "")), "ok " + str(t_mkpdf(t.dir / "r2.pdf", 1, "", text="")))
+    (t.dir / "reader.plan").write_text("fail", encoding="utf-8")
+    rc, out, errs = t.ocr(str(a), str(b))
+    t.check(rc == 0 and t.producer(a) == PRODUCER_OCRED, f"a is OCRed: {out}{errs}")
+    t.check("1 failed" in out and "no such luck" in out and t.producer(b) == "S", f"b is untouched, with the reason: {out}")
+
+
+def t_text_layer_reads_back(t: T) -> None:
+    """As they stood on real scans: a slip lying askew came back as single
+    letters, a long line in a narrow box as "MÜL ER"; and a page upside down."""
+    page = [Words("Vielen Dank für Ihren Besuch", (.2, .2, .5, .5, .18, .22)),
+            Words("JANE MÜLLER WOLLINER STR. 77 -- Россия 1100", (.6, .7, .7, .7, .6, .75)),
+            Words("stands on its head", (.9, .1, .4, .1, .9, .07))]
+    layer = t.dir / "layer.pdf"
+    layer.write_bytes(words_pdf([((3000, 4000), page)]))
+    text = " ".join(_run(["pdftotext", str(layer), "-"]).stdout.split())
+    for one in page:
+        t.check(one.text in text, f"{one.text!r} in {text!r}")
+    t.check(qpdf_check(required_tools(), layer) == 0, "qpdf calls it clean")
+    _run(["pdftoppm", "-r", "30", "-singlefile", str(layer), str(t.dir / "seen")])
+    t.check(set((t.dir / "seen.ppm").read_bytes()[20:]) == {255}, "and nothing of it is seen")
+
+
+def t_what_a_code_says(t: T) -> None:
+    t.check(code_text("https://example.org", b"") == "https://example.org", "plain text as it is")
+    t.check(code_text("A80", b"") == "", "under 4 characters: nothing")
+    t.check(code_text("DEA\x85\0\0\0\0\x04\xa0\x06\x16=\x96\x01%l\x19\x1e\xdc\x11", b"") == "", "a stamp's own data: nothing")
+    # a parcel label: fields between 0xFF, umlauts of the PC's old code page
+    label = b"0\x01\xff00001111222233\xff1\xffJANE M\x9aLLER\xffWOLLINER STR. 7\xffBERLIN\xffG\x84rtnerstr. 3\xff\x04\x8e,\x11"
+    bits = "0100" + f"{len(label):016b}" + "".join(f"{b:08b}" for b in label) + "0000"
+    raw = bytes(int(bits[i:i + 8].ljust(8, "0"), 2) for i in range(0, len(bits), 8))
+    t.check(qr_bytes(raw, 10) == label, f"the bytes of a version 10 code: {qr_bytes(raw, 10)!r}")
+    said = code_text(None, qr_bytes(raw, 10))
+    t.check(said == "00001111222233 JANE MÜLLER WOLLINER STR. 7 BERLIN Gärtnerstr. 3", f"its words: {said!r}")
+    # digits, then capitals, in a version 1 code: 4711 / AB-7
+    bits = "0001" + f"{4:010b}" + f"{471:010b}" + f"{1:04b}" + "0010" + f"{4:09b}" + f"{10 * 45 + 11:011b}" + f"{41 * 45 + 7:011b}" + "0000"
+    raw = bytes(int(bits[i:i + 8].ljust(8, "0"), 2) for i in range(0, len(bits), 8))
+    t.check(qr_bytes(raw, 1) == b"4711AB-7", f"digits and capitals: {qr_bytes(raw, 1)!r}")
+    t.check(qr_bytes(b"\x40", 40) == b"" and qr_bytes(b"", 1) == b"", "a cut code ends, it does not crash")
+
+
+def t_macos_really_reads(t: T) -> None:
+    """The one test with macOS itself behind it: the stub cannot tell whether
+    the script it stands for is right."""
+    if sys.platform != "darwin":
+        return
+    EXT.osascript = "/usr/bin/osascript"
+    page = t_mkpdf(t.dir / "page.pdf", 1, "S", text="Speaker 630197")
+    _run(["qpdf", str(page), "--rotate=90", str(t.dir / "turned.pdf")])       # lying on its side
+    pictures: List[Path] = []
+    for name in ("page", "turned"):
+        _run(["pdftoppm", "-singlefile", "-scale-to", "1500", str(t.dir / f"{name}.pdf"), str(t.dir / name)])
+        pictures.append(t.dir / f"{name}.ppm")
+    try:
+        got = read_pictures(pictures)
+    except ValueError as e:
+        t.check(False, str(e))
+        return
+    for name, read in zip(("page", "turned"), got):
+        t.check(any("Speaker 630197" in w.text and w.at[2] > w.at[0] and abs(w.at[3] - w.at[1]) < 0.01 for w in read.lines),
+                f"{name}: read, as a level line: {read}")
 
 
 def t_engine_error_is_one_document(t: T) -> None:
@@ -2126,7 +2642,7 @@ def t_timeout_retry_resolves(t: T) -> None:
     rc, out, errs = t.ocr(str(a))
     t.check(rc == 0 and t.producer(a) == PRODUCER_OCRED, f"OCRed on the retry: {out}{errs}")
     ops = [c.split()[0] for c in t.calls("engine")]
-    t.check(ops == ["sweep", "ocr", "quit", "ocr"], f"quit between the two tries: {ops}")
+    t.check(ops[:4] == ["sweep", "ocr", "quit", "ocr"], f"quit between the two tries: {ops}")
     subjects = [c.split("|")[1] for c in t.calls("notify")]
     t.check(subjects == [f"{SCRIPT_NAME} STUCK -- retrying", f"{SCRIPT_NAME} RESOLVED"], f"one incident: {subjects}")
     t.check(not list(t.dir.glob(",,my-ocr.STUCK.*")) and any(x.startswith(",,my-ocr.STUCK.") for x in t.trashed()),
@@ -2535,7 +3051,9 @@ def t_err_codes_unique(t: T) -> None:
 
 TESTS: Final[List[Callable[[T], None]]] = [
     t_verify_result, t_tag_in_place, t_qpdf_warnings_tagged, t_ocr_replaces_in_place, t_preserves_metadata, t_image_becomes_pdf, t_refused_rolls_back,
-    t_no_text_keeps_original, t_engine_error_is_one_document, t_engine_unreachable_stops_untouched,
+    t_no_text_keeps_original, t_second_reader_adds_what_was_missed, t_second_reader_only_for_thin_pages,
+    t_a_picture_keeps_its_pages, t_marked_without_text_is_read_again, t_second_reader_fails, t_text_layer_reads_back, t_what_a_code_says, t_macos_really_reads,
+    t_engine_error_is_one_document, t_engine_unreachable_stops_untouched,
     t_no_addon_refuses_untouched,
     t_timeout_retry_resolves, t_timeout_twice_stops, t_original_never_absent, t_skips, t_stdin_only_when_no_names,
     t_mutex, t_status, t_reset_two_phase, t_config_read_never_run, t_create_config,

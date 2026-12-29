@@ -13,18 +13,24 @@ printf '%s\n' a.pdf b.png | my-ocr
 my-ocr --file list.txt --move-failed-to ~/failed
 ```
 
+What that OCR takes for a picture and leaves out -- a label on a dark box, a
+business card, a photographed parcel, a QR code -- **macOS** itself reads in a
+second pass, on this Mac.
+
 Input may be **PDF, JPEG, PNG or TIFF**. A picture becomes a PDF of the same
 name beside it (never over an existing one).
 
 ## What happens to one document
 
 1. **Checks.** Skipped and left where they are: documents already OCRed (their
-   PDF Producer contains `FineReader`), encrypted PDFs (listed at the end),
+   PDF Producer contains `FineReader`; one without any text is read again until
+   macOS has seen it, too), encrypted PDFs (listed at the end),
    names matching `NO_OCR_FILENAME_PATTERNS`, folders, other file types, a file
    named twice. `--force` OCRs already-OCRed documents again.
 2. **A copy goes to DEVONthink** -- never the original -- into a group of its
    own, `/my-ocr` in the global Inbox. DEVONthink OCRs it, my-ocr exports the
-   result and deletes DEVONthink's record again.
+   result and deletes DEVONthink's record again, and the working copies it
+   leaves in the Trash.
 3. **The result is checked** while the original is still untouched:
    - it parses as a PDF;
    - its page count is **not lower** than the input's (more is fine: the OCR
@@ -32,12 +38,23 @@ name beside it (never over an existing one).
    - `qpdf --check` passes -- qpdf walks every object and stream, where
      `pdfinfo` reads only the page tree. Its exit is graded: 0 clean, 3
      warnings only, anything else damage.
-4. **It is marked**: my-ocr writes `FineReader (my-ocr: OCR by DEVONthink/ABBYY)`
+4. **Pages with little or no text are read again** -- fewer than 400 characters
+   -- by macOS (Vision: on this Mac, nothing leaves it). Its lines, where it
+   read clearly more than the OCR did, and what the page's QR and bar codes
+   *say* are laid over the page as invisible text, and the document passes the
+   check of step 3 once more. A PDF with little text on *every* page is a
+   picture: unless the OCR read more, it keeps its own pages, as the OCR's copy
+   of one may be grey and coarse. A page lying on its side or on its head
+   gets its text in reading order. A code whose content no person reads -- a
+   stamp's, some parcel services' -- adds nothing. When macOS cannot read a
+   page, the run says so and the OCR's result stands.
+5. **It is marked**: my-ocr writes `FineReader (my-ocr: OCR by DEVONthink/ABBYY)`,
+   or `... by DEVONthink/ABBYY and macOS)` when the second pass added text,
    into the PDF Producer (DEVONthink leaves it empty). That mark is how
    my-scan, and every later run, knows the document is done. The tag is a qpdf
    JSON round trip -- the page content is copied through untouched -- and is
    checked again before it is installed.
-5. **It takes the original's place.** The original is *copied* to the Trash
+6. **It takes the original's place.** The original is *copied* to the Trash
    first, then the result is renamed over it in one step. The document is
    never absent: a run killed in between leaves the original in place and a
    spare copy in the Trash. The replacement keeps the original's permissions,
@@ -49,9 +66,9 @@ Every document ends in exactly one of four outcomes, each reported:
 | outcome | what it means | where the document is |
 |---|---|---|
 | OCRed | the searchable PDF is in place | where it was |
-| no text | nothing to recognise -- a photograph, a blank page | a PDF original is **kept** and marked `FineReader (my-ocr: no text found -- original kept)`, so no later run OCRs it again; for a picture, the OCR's PDF |
+| no text | neither reader finds any -- a photograph, a blank page | a PDF original is **kept** and marked `FineReader (my-ocr: no text found by DEVONthink/ABBYY nor macOS -- original kept)`, so no later run OCRs it again; for a picture, the OCR's PDF |
 | REFUSED | the result failed the check -- the original was NOT replaced; you get a notification | `--move-failed-to` / `MOVE_FAILED_TO`, else where it was; the result is in the Trash, named `<name>.my-ocr-result.pdf` |
-| FAILED | DEVONthink could not OCR it | the same |
+| FAILED | DEVONthink could not OCR it; or it found no text and macOS could not read the pages again | the same |
 
 No text is not a failure: the checks are the evidence that the OCR ran
 correctly, and a page with nothing on it is a finding about the document. It is
@@ -181,7 +198,7 @@ pick-up.
   run asks for the macOS Automation consent to control DEVONthink -- answer it
   once at the Mac, or allow it in System Settings > Privacy & Security >
   Automation.
-- `pdfinfo`, `pdftotext` (poppler) and `qpdf`. my-ocr refuses to start without
+- `pdfinfo`, `pdftotext`, `pdftoppm` (poppler) and `qpdf`. my-ocr refuses to start without
   them: a result nothing has checked never replaces an original.
 - `python3` 3.9 or later, standard library only.
 - `my-notify`, for the alerts.
