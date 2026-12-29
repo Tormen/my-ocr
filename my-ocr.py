@@ -1341,6 +1341,20 @@ def ask_devonthink(run: Run, copy: Path, out: Path) -> Answer:
     return a
 
 
+def markings_drawn(tools: Dict[str, str], copy: Path, wd: Path) -> Path:
+    """`copy` with its markings -- a line, a highlight, a stamp, a filled form
+    field, drawn OVER the page by a PDF program -- made part of the page: the
+    OCR draws the page anew and drops them (an orange outline in a floor plan
+    came back as a black "Draft"). `copy` itself where qpdf cannot."""
+    drawn = wd / "drawn" / copy.name
+    drawn.parent.mkdir()
+    r = _run([tools["qpdf"], "--generate-appearances", "--flatten-annotations=screen", str(copy), str(drawn)], timeout=300)
+    if r.returncode in _QPDF_OK:
+        return drawn
+    OUT.msg(f"    > note: markings drawn over its pages, if any, may be missing in the result (qpdf: exit {r.returncode})")
+    return copy
+
+
 def ocr_one(run: Run, original: Path, kind: str, pages_in: Optional[int]) -> Done:
     """OCR one document, and leave it in exactly one of four states.
 
@@ -1353,7 +1367,7 @@ def ocr_one(run: Run, original: Path, kind: str, pages_in: Optional[int]) -> Don
     copy = wd / (f"my-ocr-{os.getpid()}-{run.n}." + ("pdf" if kind == "PDF" else original.suffix.lower().lstrip(".") or kind.lower()))
     shutil.copyfile(str(original), str(copy))
 
-    a = ask_devonthink(run, copy, out)
+    a = ask_devonthink(run, markings_drawn(run.tools, copy, wd) if kind == "PDF" else copy, out)
     # DEVONthink puts its own copy of the copy into the Trash, twice a document:
     # scratch, not the user's (no right to list the Trash: they stay there)
     with contextlib.suppress(OSError):
@@ -2217,6 +2231,14 @@ class T:
     def pages(self, p: Path) -> Optional[int]:
         return pdf_facts(required_tools(), p).pages
 
+    def colour_at(self, p: Path, x: int, y: int) -> Tuple[int, ...]:
+        """The colour of page 1 of P, x and y points from its bottom left."""
+        d = subprocess.run([required_tools()["pdftoppm"], "-r", "72", "-l", "1", str(p)], capture_output=True).stdout
+        size, data = d.split(b"\n", 3)[1], d.split(b"\n", 3)[3]
+        wide, high = map(int, size.split())
+        at = ((high - 1 - y) * wide + x) * 3
+        return tuple(data[at:at + 3])
+
     def trashed(self) -> List[str]:
         return sorted(x.name for x in (self.dir / "Trash").iterdir())
 
@@ -2518,6 +2540,27 @@ def t_a_picture_keeps_its_pages(t: T) -> None:
         text = " ".join(_run(["pdftotext", str(doc), "-"]).stdout.split())
         t.check(rc == 0 and (mangled[:8] in text) == kept, f"{name}: the OCR's copy {'stays' if kept else 'goes'}: {text!r} {out}{errs}")
         t.check((seen in text) == (not kept), f"{name}: macOS's words only where it read more: {text!r}")
+
+
+def t_markings_stay(t: T) -> None:
+    """The real case: an orange outline drawn into a floor plan (a stamp with
+    its own picture) came back from the OCR as a black "Draft". What
+    DEVONthink is given has it as part of the page, no longer over it."""
+    drawn = b"1 0.5 0 rg 0 0 100 50 re f"
+    doc, given = t_mkpdf(t.dir / "plan.pdf", 1, "S"), t.dir / "given.pdf"
+    doc.write_bytes(doc.read_bytes().replace(b"/MediaBox [0 0 300 200]", b"""/MediaBox [0 0 300 200] /Annots [<< /Type /Annot
+        /Subtype /Stamp /F 4 /Rect [50 20 150 70] /AP << /N 90 0 R >> >>]""").replace(
+        b"xref\n", b"90 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 100 50] /Length %d >>\nstream\n%s\nendstream\nendobj\nxref\n"
+        % (len(drawn), drawn), 1))
+    before = t.colour_at(doc, 100, 45)
+    t.plan()
+    engine = Path(EXT.osascript)
+    engine.write_text(engine.read_text(encoding="utf-8").replace("src = arg or args[0]", "src = arg or args[0]\nshutil.copyfile(args[0], "
+                                                                  "os.path.join(d, 'given.pdf'))"), encoding="utf-8")
+    rc, out, errs = t.ocr(str(doc))
+    t.check(rc == 0 and before[0] > 250 and before[2] == 0 and t.colour_at(given, 100, 45) == before, f"drawn: {before} {out}{errs}")
+    t.check("/Stamp" not in _run([required_tools()["qpdf"], "--qdf", "--object-streams=disable", str(given), "-"]).stdout,
+            "no longer a stamp of its own")
 
 
 def t_marked_without_text_is_read_again(t: T) -> None:
@@ -3052,7 +3095,7 @@ def t_err_codes_unique(t: T) -> None:
 TESTS: Final[List[Callable[[T], None]]] = [
     t_verify_result, t_tag_in_place, t_qpdf_warnings_tagged, t_ocr_replaces_in_place, t_preserves_metadata, t_image_becomes_pdf, t_refused_rolls_back,
     t_no_text_keeps_original, t_second_reader_adds_what_was_missed, t_second_reader_only_for_thin_pages,
-    t_a_picture_keeps_its_pages, t_marked_without_text_is_read_again, t_second_reader_fails, t_text_layer_reads_back, t_what_a_code_says, t_macos_really_reads,
+    t_a_picture_keeps_its_pages, t_markings_stay, t_marked_without_text_is_read_again, t_second_reader_fails, t_text_layer_reads_back, t_what_a_code_says, t_macos_really_reads,
     t_engine_error_is_one_document, t_engine_unreachable_stops_untouched,
     t_no_addon_refuses_untouched,
     t_timeout_retry_resolves, t_timeout_twice_stops, t_original_never_absent, t_skips, t_stdin_only_when_no_names,

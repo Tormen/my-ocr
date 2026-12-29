@@ -27,9 +27,11 @@ name beside it (never over an existing one).
    macOS has seen it, too), encrypted PDFs (listed at the end),
    names matching `NO_OCR_FILENAME_PATTERNS`, folders, other file types, a file
    named twice. `--force` OCRs already-OCRed documents again.
-2. **A copy goes to DEVONthink** -- never the original -- into a group of its
-   own, `/my-ocr` in the global Inbox. DEVONthink OCRs it, my-ocr exports the
-   result and deletes DEVONthink's record again, and the working copies it
+2. **A copy goes to DEVONthink** -- never the original; markings drawn over a
+   PDF's pages (lines, highlights, stamps, filled fields) are made part of the
+   page in it, as the OCR drops or garbles them -- into a group of
+   its own, `/my-ocr` in the global Inbox. DEVONthink OCRs it, my-ocr exports
+   the result and deletes DEVONthink's record again, and the working copies it
    leaves in the Trash.
 3. **The result is checked** while the original is still untouched:
    - it parses as a PDF;
