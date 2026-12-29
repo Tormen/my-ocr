@@ -19,8 +19,10 @@ environments whose PATH finds Apple's /usr/bin/python3 first.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import dataclasses
 import datetime
+import errno
 import fnmatch
 import getpass
 import hashlib
@@ -516,6 +518,76 @@ def verify_result(tools: Dict[str, str], result: Path, pages_in: Optional[int]) 
     return Verdict(no_text=text_chars(tools, result) == 0, notes=tuple(notes))
 
 
+# macOS copyfile(3) flags (<copyfile.h>): carry extended attributes (Finder
+# tags, FinderInfo, comments), ACLs, mode, flags, mtime and birthtime onto a
+# replacement file before os.replace(). Python's shutil.copystat drops
+# extended attributes and birthtime on macOS.
+_COPYFILE_ACL: Final = 1 << 0
+_COPYFILE_STAT: Final = 1 << 1
+_COPYFILE_XATTR: Final = 1 << 2
+_COPYFILE_METADATA: Final = _COPYFILE_ACL | _COPYFILE_STAT | _COPYFILE_XATTR
+
+_CopyfileFn = Callable[[bytes, bytes, Optional[int], int], int]
+_copyfile_fn: Optional[_CopyfileFn] = None
+_copyfile_loaded = False
+
+
+def _mac_copyfile(src: Path, dst: Path, flags: int) -> Tuple[int, int]:
+    """Call macOS copyfile(3); returns (rc, errno), or (-1, ENOSYS) if absent."""
+    global _copyfile_fn, _copyfile_loaded
+    if not _copyfile_loaded:
+        _copyfile_loaded = True
+        try:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            proto = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p,
+                                     ctypes.c_void_p, ctypes.c_uint32, use_errno=True)
+            _copyfile_fn = cast(_CopyfileFn, proto(("copyfile", lib)))
+        except (OSError, AttributeError):
+            _copyfile_fn = None
+    if _copyfile_fn is None:
+        return -1, errno.ENOSYS
+    ctypes.set_errno(0)
+    rc = _copyfile_fn(os.fsencode(src), os.fsencode(dst), None, flags)
+    return rc, ctypes.get_errno()
+
+
+def copy_metadata(src: Path, dst: Path) -> None:
+    """Carry `src`'s metadata onto `dst`: extended attributes (including Finder
+    tags), ACLs, mode, flags, mtime and birthtime.
+
+    Tries one copyfile(3) COPYFILE_METADATA call first; if the volume refuses a
+    part (e.g. ACLs on a network share), applies xattrs, ACLs and stat
+    individually so one missing feature does not drop the others, falling back
+    to shutil.copystat. A failed xattr copy warns rather than losing tags
+    silently."""
+    rc, errnum = _mac_copyfile(src, dst, _COPYFILE_METADATA)
+    if rc == 0:
+        return
+    if errnum != errno.ENOSYS:
+        xrc, xerr = _mac_copyfile(src, dst, _COPYFILE_XATTR)
+        if xrc != 0 and xerr not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            OUT.warn(f"could not preserve extended attributes of '{src.name}': {os.strerror(xerr)}")
+        _mac_copyfile(src, dst, _COPYFILE_ACL)
+        if _mac_copyfile(src, dst, _COPYFILE_STAT)[0] == 0:
+            return
+    with contextlib.suppress(OSError):
+        shutil.copystat(str(src), str(dst))
+
+
+def _remove_temp(path: Path) -> None:
+    """Remove a temp file, clearing immutable flags if it inherited them."""
+    if not os.path.lexists(path):
+        return
+    try:
+        path.unlink()
+    except OSError:
+        if hasattr(os, "chflags"):
+            with contextlib.suppress(OSError):
+                os.chflags(str(path), 0)
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
 def tag_producer(tools: Dict[str, str], path: Path, producer: str) -> str:
     """Write `producer` into the PDF's /Producer, in place; "" = done, else why not.
 
@@ -558,15 +630,14 @@ def tag_producer(tools: Dict[str, str], path: Path, producer: str) -> str:
             return "the tagged copy does not survive qpdf --check"
         if producer not in after.producer:
             return f"the tagged copy reads Producer '{after.producer}'"
-        shutil.copymode(str(path), str(new))
+        copy_metadata(path, new)
         os.replace(str(new), str(path))
         return ""
     except OSError as e:
         return f"{e.strerror or e}"
     finally:
         for p in (js, new):
-            with contextlib.suppress(OSError):
-                p.unlink()
+            _remove_temp(p)
 
 
 # --- 3. DEVONthink ---------------------------------------------------------
@@ -888,14 +959,17 @@ def install(result: Path, target: Path, original: Path) -> str:
     The document is never absent, at any moment: the original is COPIED to the
     Trash first, then the result -- already beside the target, on the same
     disk -- is renamed over it in one step. A run killed in between leaves the
-    original in place and a spare copy in the Trash, never a hole."""
+    original in place and a spare copy in the Trash, never a hole. The
+    replacement keeps the original's metadata (extended attributes including
+    Finder tags, ACLs, mode, timestamps and flags)."""
     tmp = target.with_name(f".{target.name}.my-ocr.{os.getpid()}.new")
     try:
         shutil.copyfile(str(result), str(tmp))
-        with contextlib.suppress(OSError):
-            shutil.copymode(str(original), str(tmp))
+        copy_metadata(original, tmp)
         try:
-            shutil.copy2(str(original), str(free_name(EXT.trash_dir, original.name)))
+            trash_copy = free_name(EXT.trash_dir, original.name)
+            shutil.copyfile(str(original), str(trash_copy))
+            copy_metadata(original, trash_copy)
         except OSError as e:
             return f"could not put the original into the Trash first ({e.strerror}) -- nothing replaced"
         os.replace(str(tmp), str(target))
@@ -905,8 +979,7 @@ def install(result: Path, target: Path, original: Path) -> str:
     except OSError as e:
         return f"{e.strerror or e}"
     finally:
-        with contextlib.suppress(OSError):
-            tmp.unlink()
+        _remove_temp(tmp)
 
 
 def ask_devonthink(run: Run, copy: Path, out: Path) -> Answer:
@@ -1828,6 +1901,102 @@ def t_ocr_replaces_in_place(t: T) -> None:
             f"DEVONthink saw a COPY in the work folder, after the sweep: {calls}")
 
 
+def t_preserves_metadata(t: T) -> None:
+    """Finder tags (com.apple.metadata:_kMDItemUserTags), other xattrs, mode
+    and modification date survive OCR replacement (install), no-text in-place
+    marking (tag_producer), picture-to-PDF conversion, and read-only originals;
+    a locked (uchg) original leaves no stray temp file."""
+    import stat
+
+    def set_tags(p: Path, tags: List[str]) -> None:
+        raw = plistlib.dumps(tags, fmt=plistlib.FMT_BINARY)
+        r = _run(["/usr/bin/xattr", "-wx", "com.apple.metadata:_kMDItemUserTags", raw.hex(), str(p)])
+        t.check(r.returncode == 0, f"set Finder tags on {p.name}: {r.stderr}")
+
+    def get_tags(p: Path) -> Optional[List[str]]:
+        r = _run(["/usr/bin/xattr", "-px", "com.apple.metadata:_kMDItemUserTags", str(p)])
+        if r.returncode != 0:
+            return None
+        loaded: object = plistlib.loads(bytes.fromhex("".join(r.stdout.split())))
+        return [str(x) for x in cast(List[object], loaded)] if isinstance(loaded, list) else None
+
+    old_mtime = 1577836800          # 2020-01-01T00:00:00Z
+
+    # 1. OCRed PDF (install)
+    doc = t_mkpdf(t.dir / "scan.pdf", 2, "SomeScanner", text="")
+    set_tags(doc, ["Tax\n0", "Red\n6"])
+    _run(["/usr/bin/xattr", "-w", "com.apple.metadata:kMDItemFinderComment", "keep this", str(doc)])
+    doc.chmod(0o640)
+    os.utime(doc, (old_mtime, old_mtime))
+    t.plan("ok " + str(t_mkpdf(t.dir / "res.pdf", 2, "")))
+    rc, _, errs = t.ocr(str(doc))
+    t.check(rc == 0 and t.producer(doc) == PRODUCER_OCRED, f"OCRed: rc {rc} {errs}")
+    t.check(get_tags(doc) == ["Tax\n0", "Red\n6"], f"OCRed PDF kept Finder tags: {get_tags(doc)!r}")
+    c = _run(["/usr/bin/xattr", "-p", "com.apple.metadata:kMDItemFinderComment", str(doc)])
+    t.check(c.returncode == 0 and c.stdout.strip() == "keep this", f"OCRed PDF kept Finder comment: {c.stdout!r}")
+    t.check(int(doc.stat().st_mtime) == old_mtime, f"OCRed PDF kept mtime: {doc.stat().st_mtime}")
+    t.check(doc.stat().st_mode & 0o777 == 0o640, f"OCRed PDF kept mode: {oct(doc.stat().st_mode & 0o777)}")
+    trashed = t.dir / "Trash" / "scan.pdf"
+    t.check(get_tags(trashed) == ["Tax\n0", "Red\n6"] and int(trashed.stat().st_mtime) == old_mtime,
+            f"Trash backup kept Finder tags and mtime: {get_tags(trashed)!r} {trashed.stat().st_mtime}")
+
+    # 2. no-text PDF kept and marked in place (tag_producer)
+    photo = t_mkpdf(t.dir / "photo.pdf", 1, "SomeScanner", text="")
+    set_tags(photo, ["Receipt\n0"])
+    photo.chmod(0o640)
+    os.utime(photo, (old_mtime, old_mtime))
+    t.plan("ok " + str(t_mkpdf(t.dir / "res_notext.pdf", 1, "", text="")))
+    rc, _, errs = t.ocr(str(photo))
+    t.check(rc == 0 and t.producer(photo) == PRODUCER_NOTEXT, f"no-text marked: rc {rc} {errs}")
+    t.check(get_tags(photo) == ["Receipt\n0"], f"no-text PDF kept Finder tags: {get_tags(photo)!r}")
+    t.check(int(photo.stat().st_mtime) == old_mtime, f"no-text PDF kept mtime: {photo.stat().st_mtime}")
+    t.check(photo.stat().st_mode & 0o777 == 0o640, f"no-text PDF kept mode: {oct(photo.stat().st_mode & 0o777)}")
+
+    # 3. picture -> PDF (install, original != target)
+    img = t_mkpng(t.dir / "pic.png")
+    set_tags(img, ["Scan\n0"])
+    os.utime(img, (old_mtime, old_mtime))
+    t.plan("ok " + str(t_mkpdf(t.dir / "res_pic.pdf", 1, "")))
+    rc, _, errs = t.ocr(str(img))
+    pdf = t.dir / "pic.pdf"
+    t.check(rc == 0 and pdf.is_file() and not img.exists(), f"pic.png -> pic.pdf: rc {rc} {errs}")
+    t.check(get_tags(pdf) == ["Scan\n0"], f"pic.pdf kept Finder tags: {get_tags(pdf)!r}")
+    t.check(int(pdf.stat().st_mtime) == old_mtime, f"pic.pdf kept mtime: {pdf.stat().st_mtime}")
+
+    # 4. read-only (0444) PDF
+    ro = t_mkpdf(t.dir / "ro.pdf", 1, "SomeScanner", text="")
+    set_tags(ro, ["Archive\n0"])
+    os.utime(ro, (old_mtime, old_mtime))
+    ro.chmod(0o444)
+    try:
+        t.plan("ok " + str(t_mkpdf(t.dir / "res_ro.pdf", 1, "")))
+        rc, _, errs = t.ocr(str(ro))
+        t.check(rc == 0 and t.producer(ro) == PRODUCER_OCRED, f"read-only PDF OCRed: rc {rc} {errs}")
+        t.check(get_tags(ro) == ["Archive\n0"], f"read-only PDF kept Finder tags: {get_tags(ro)!r}")
+        t.check(int(ro.stat().st_mtime) == old_mtime, f"read-only PDF kept mtime: {ro.stat().st_mtime}")
+        t.check(ro.stat().st_mode & 0o777 == 0o444, f"read-only PDF kept mode: {oct(ro.stat().st_mode & 0o777)}")
+    finally:
+        for p in (ro, t.dir / "Trash" / "ro.pdf"):
+            if p.exists():
+                p.chmod(0o644)
+
+    # 5. locked (uchg) PDF: replacement fails cleanly with no leftover temp file
+    locked = t_mkpdf(t.dir / "locked.pdf", 1, "SomeScanner", text="")
+    if hasattr(os, "chflags"):
+        os.chflags(str(locked), stat.UF_IMMUTABLE)
+        try:
+            t.plan("ok " + str(t_mkpdf(t.dir / "res_locked.pdf", 1, "")))
+            rc, out, _ = t.ocr(str(locked))
+            t.check(rc == 0 and "FAILED" in out, f"locked PDF reported FAILED: {out}")
+            leftovers = [x.name for x in t.dir.iterdir() if x.name.startswith(".")]
+            t.check(leftovers == [], f"no leftover locked temp file: {leftovers}")
+        finally:
+            for p in (locked, t.dir / "Trash" / "locked.pdf", *[x for x in t.dir.iterdir() if x.name.startswith(".")]):
+                if p.exists():
+                    with contextlib.suppress(OSError):
+                        os.chflags(str(p), 0)
+
+
 def t_mkpng(path: Path) -> Path:
     """A real 1x1 PNG -- `file` must recognise it."""
     import struct
@@ -2329,7 +2498,7 @@ def t_err_codes_unique(t: T) -> None:
 
 
 TESTS: Final[List[Callable[[T], None]]] = [
-    t_verify_result, t_tag_in_place, t_ocr_replaces_in_place, t_image_becomes_pdf, t_refused_rolls_back,
+    t_verify_result, t_tag_in_place, t_ocr_replaces_in_place, t_preserves_metadata, t_image_becomes_pdf, t_refused_rolls_back,
     t_no_text_keeps_original, t_engine_error_is_one_document, t_engine_unreachable_stops_untouched,
     t_no_addon_refuses_untouched,
     t_timeout_retry_resolves, t_timeout_twice_stops, t_original_never_absent, t_skips, t_stdin_only_when_no_names,

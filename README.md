@@ -40,7 +40,9 @@ name beside it (never over an existing one).
 5. **It takes the original's place.** The original is *copied* to the Trash
    first, then the result is renamed over it in one step. The document is
    never absent: a run killed in between leaves the original in place and a
-   spare copy in the Trash.
+   spare copy in the Trash. The replacement keeps the original's permissions,
+   timestamps and extended attributes (including Finder tags); so does a
+   no-text PDF marked in place.
 
 Every document ends in exactly one of four outcomes, each reported:
 
