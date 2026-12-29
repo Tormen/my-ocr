@@ -44,8 +44,8 @@ from pathlib import Path
 from typing import IO, Callable, Dict, Final, List, Literal, NoReturn, Optional, Sequence, Tuple, cast
 
 SCRIPT_NAME: Final = "my-ocr"
-SCRIPT_VERSION: Final = "1.2"
-SCRIPT_COMMIT: Final = "6cf1fe9"
+SCRIPT_VERSION: Final = "1.3"
+SCRIPT_COMMIT: Final = "a6e2bd3"
 REPOSITORY: Final = "Tormen/my-ocr"      # whose tags --version may read as releases
 
 # The mark of a document that went through OCR. my-scan files a document only
