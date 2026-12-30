@@ -22,6 +22,7 @@ import contextlib
 import ctypes
 import dataclasses
 import datetime
+import filecmp
 import errno
 import fnmatch
 import getpass
@@ -45,8 +46,8 @@ from pathlib import Path
 from typing import IO, Any, Callable, Dict, Final, List, Literal, NoReturn, Optional, Sequence, Tuple, cast
 
 SCRIPT_NAME: Final = "my-ocr"
-SCRIPT_VERSION: Final = "1.13"
-SCRIPT_COMMIT: Final = "e8d2bf9784"
+SCRIPT_VERSION: Final = "1.14"
+SCRIPT_COMMIT: Final = "11ce5bb785"
 REPOSITORY: Final = "Tormen/my-ocr"      # whose tags --version may read as releases
 
 # The mark of a document that went through OCR. my-scan files a document only
@@ -241,6 +242,7 @@ class Settings:
     log: bool
     stuck_marker_dir: Path
     notify_cmd: str
+    keep_originals: bool = False            # --keep-originals: this run's, no key
 
     def __post_init__(self) -> None:
         assert self.ocr_timeout > 0 and self.mutex_timeout >= 0, "checked where the config is read"
@@ -1482,11 +1484,17 @@ class Run:
     n: int = 0
 
 
-def install(result: Path, target: Path, original: Path) -> str:
+def kept_folder(s: Settings, original: Path) -> Path:
+    """Where --keep-originals puts ORIGINAL: below STATE_DIR/originals, at the path it was called by -- /docs/x, not
+    where a link on the way leads."""
+    return s.state_dir / "originals" / Path(os.path.abspath(original)).parent.relative_to("/")
+
+
+def install(s: Settings, result: Path, target: Path, original: Path) -> str:
     """Put `result` in place of `original` at `target`; "" = done, else why not.
 
     The document is never absent, at any moment: the original is COPIED to the
-    Trash first, then the result -- already beside the target, on the same
+    Trash -- with --keep-originals to its kept_folder, and compared there -- first, then the result -- already beside the target, on the same
     disk -- is renamed over it in one step. A run killed in between leaves the
     original in place and a spare copy in the Trash, never a hole. The
     replacement keeps the original's metadata (extended attributes including
@@ -1495,15 +1503,20 @@ def install(result: Path, target: Path, original: Path) -> str:
     try:
         shutil.copyfile(str(result), str(tmp))
         copy_metadata(original, tmp)
+        folder = kept_folder(s, original) if s.keep_originals else EXT.trash_dir
         try:
-            trash_copy = free_name(EXT.trash_dir, original.name)
-            shutil.copyfile(str(original), str(trash_copy))
-            copy_metadata(original, trash_copy)
+            if s.keep_originals:
+                folder.mkdir(parents=True, exist_ok=True)
+            spare = free_name(folder, original.name)
+            shutil.copyfile(str(original), str(spare))
+            copy_metadata(original, spare)
+            if s.keep_originals and not filecmp.cmp(str(original), str(spare), shallow=False):
+                return f"the original kept in {spare} is not what it was -- nothing replaced"
         except OSError as e:
-            return f"could not put the original into the Trash first ({e.strerror}) -- nothing replaced"
+            return f"could not put the original into {folder if s.keep_originals else 'the Trash'} first ({e.strerror}) -- nothing replaced"
         os.replace(str(tmp), str(target))
         if original != target:
-            original.unlink()          # its copy is in the Trash
+            original.unlink()          # its copy is in the folder
         return ""
     except OSError as e:
         return f"{e.strerror or e}"
@@ -1559,7 +1572,7 @@ def read_again(run: Run, original: Path, copy: Path, wd: Path, ocred: bool) -> D
         why = tag_producer(run.tools, original, PRODUCER_AGAIN)
         return Done("failed", original, f"it could not be marked as read again ({why})") if why else Done(
             "again", original, "macOS reads nothing its text has not -- marked as done")
-    why = tag_producer(run.tools, second.made, PRODUCER_AGAIN) or install(second.made, original, original)
+    why = tag_producer(run.tools, second.made, PRODUCER_AGAIN) or install(run.s, second.made, original, original)
     return Done("failed", original, f"the result could not be put in place: {why}") if why else Done("again", original, second.said)
 
 
@@ -1664,7 +1677,7 @@ def ocr_one(run: Run, item: Item) -> Done:
     if target != original and (target.exists() or target.is_symlink()):
         return Done("failed", original, f"'{target.name}' already exists beside it -- nothing was replaced; "
                                         f"{quarantine(run.s, original)}")
-    why = install(result, target, original)
+    why = install(run.s, result, target, original)
     if why:
         return Done("failed", original, f"the result could not be put in place: {why}")
     return Done("notext" if v.no_text else "ocred", target,
@@ -2084,7 +2097,7 @@ usage: {SCRIPT_NAME} [OPTIONS] [--] [<FILE>..]
 Make scanned PDFs and pictures (JPEG, PNG, TIFF) searchable with DEVONthink's
 OCR (the ABBYY FineReader engine). Each document that is OCRed is REPLACED
 by the searchable PDF -- a picture by a PDF of the same name -- and the
-original goes to the Trash. Nothing is replaced before the result has passed
+original goes to the Trash (--keep-originals: is kept). Nothing is replaced before the result has passed
 the check: it parses, kept every page, qpdf calls it sound.
 
 A page on which that OCR finds little or no text -- a label on a dark box, a
@@ -2133,6 +2146,8 @@ COMMANDS
 OPTIONS
   -f, --file <FILE>         read the names to OCR from FILE, one per line
   --move-failed-to <DIR>    where REFUSED and FAILED documents go (else MOVE_FAILED_TO)
+  --keep-originals          an original goes below STATE_DIR/originals, at its
+                            own path, instead of into the Trash
   -F, --force               OCR documents that are already OCRed, too
   -Q, --quiet               nothing on the terminal but errors
   -V, --verbose             also each skipped file, and the paths
@@ -2174,6 +2189,7 @@ class Cli:
     file_list: Optional[str] = None
     move_failed_to: Optional[str] = None
     force: bool = False
+    keep_originals: bool = False
     quiet: bool = False
     vrb: bool = False
     dbg: bool = False
@@ -2225,6 +2241,8 @@ def parse_cli(argv: Sequence[str]) -> Cli:
             c.dbg = True
         elif a in ("-F", "--force"):
             c.force = True
+        elif a == "--keep-originals":
+            c.keep_originals = True
         elif a in ("-l", "--log"):
             c.log = True
         elif a in ("-L", "--no-log"):
@@ -2279,7 +2297,7 @@ def run(argv: Sequence[str]) -> int:
     if c.command == "help" or (not argv and sys.stdin.isatty()):
         OUT.result(HELP)
         return 0
-    s = load_settings(c.config)
+    s = dataclasses.replace(load_settings(c.config), keep_originals=c.keep_originals)
     if c.move_failed_to is not None:
         s = dataclasses.replace(s, move_failed_to=c.move_failed_to)
     elif s.move_failed_to and not Path(s.move_failed_to).is_dir():
@@ -3160,6 +3178,32 @@ def t_original_never_absent(t: T) -> None:
     t.check(sorted(x.name for x in t.dir.iterdir() if x.name.startswith(".")) == [], "no temp file left beside it")
 
 
+def t_keep_originals(t: T) -> None:
+    """The user, 2026-12-30: "Keep the originals" of the documents read again. Two versions of one name are both kept, at
+    the path each was called by, a picture's too; none can be kept: the document stays as it is. The Trash gets nothing."""
+    doc = t_mkpdf(t.dir / "scan.pdf", 1, "S")
+    kept = t.dir / "state" / "originals" / str(t.dir).lstrip("/")
+    first = doc.read_bytes()
+    t.plan("ok " + str(t_mkpdf(t.dir / "res.pdf", 1, "")))
+    rc, out, errs = t.ocr("--keep-originals", str(doc))
+    t.check(rc == 0 and "1 OCRed" in out and doc.read_bytes() != first and (kept / "scan.pdf").read_bytes() == first and t.trashed() == [],
+            f"kept at its path: {out}{errs} {t.trashed()}")
+    t_mkpdf(doc, 1, "another")
+    second = doc.read_bytes()
+    t.ocr("--keep-originals", str(doc))
+    t.check((kept / "scan.pdf").read_bytes() == first and sorted(x.read_bytes() for x in kept.iterdir()) == sorted([first, second]),
+            f"both versions: {[x.name for x in kept.iterdir()]}")
+    t_mkpdf(doc, 1, "third")
+    third, names = doc.read_bytes(), sorted(x.name for x in kept.iterdir())
+    kept.chmod(0o500)
+    try:
+        rc, out, errs = t.ocr("--keep-originals", str(doc))
+    finally:
+        kept.chmod(0o700)
+    t.check(doc.read_bytes() == third and "FAILED" in out and "nothing replaced" in out and sorted(x.name for x in kept.iterdir()) == names and t.trashed() == [],
+            f"cannot be kept: untouched, and said: rc {rc} {out}{errs}")
+
+
 def t_skips(t: T) -> None:
     done = t_mkpdf(t.dir / "done.pdf", 1, PRODUCER_OCRED)
     old = t_mkpdf(t.dir / "old.pdf", 1, "ABBYY FineReader 12")
@@ -3614,7 +3658,7 @@ TESTS: Final[List[Callable[[T], None]]] = [
     t_a_picture_keeps_its_pages, t_markings_stay, t_protected_is_read, t_marked_without_text_is_read_again, t_garbled, t_garbled_is_read_again, t_garbled_keeps_the_numbers, t_garbled_keeps_the_better, t_garbled_after_the_ocr, t_second_reader_fails, t_words_change_nothing_seen, t_text_layer_reads_back, t_what_a_code_says, t_macos_really_reads,
     t_engine_error_is_one_document, t_engine_unreachable_stops_untouched,
     t_no_addon_refuses_untouched,
-    t_timeout_retry_resolves, t_timeout_twice_stops, t_original_never_absent, t_skips, t_stdin_only_when_no_names,
+    t_timeout_retry_resolves, t_timeout_twice_stops, t_original_never_absent, t_keep_originals, t_skips, t_stdin_only_when_no_names,
     t_mutex, t_status, t_reset_two_phase, t_config_read_never_run, t_create_config,
     t_site_conf_gives_the_bases_and_the_search, t_output_layers, t_ctrl_c,
     t_bug_trace, t_test_mail, t_notify_cmd_is_the_configs, t_version, t_version_counts_from_the_release, t_help_claims, t_python39_grammar, t_applescript_words, t_waits_for_inbox, t_sweep_reads_children_once,

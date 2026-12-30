@@ -70,7 +70,10 @@ name beside it (never over an existing one).
 6. **It takes the original's place.** The original is *copied* to the Trash
    first, then the result is renamed over it in one step. The document is
    never absent: a run killed in between leaves the original in place and a
-   spare copy in the Trash. The replacement keeps the original's permissions,
+   spare copy in the Trash. With `--keep-originals` the copy goes below
+   `STATE_DIR/originals/` instead, at the path the document was called by, is
+   compared with the original, and is never written over; one that cannot be
+   kept leaves the document as it is (FAILED). The replacement keeps the original's permissions,
    timestamps and extended attributes (including Finder tags); so does a
    no-text PDF marked in place.
 
