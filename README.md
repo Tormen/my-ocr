@@ -23,7 +23,7 @@ name beside it (never over an existing one).
 ## What happens to one document
 
 1. **Checks.** Skipped and left where they are: documents already OCRed (their
-   PDF Producer contains `FineReader`; one without any text is read again until
+   PDF Producer contains `FineReader`; one without any text, or with a garbled one, is read again until
    macOS has seen it, too), PDFs that open with a password only (listed at the end),
    names matching `NO_OCR_FILENAME_PATTERNS`, folders, other file types, a file
    named twice. `--force` OCRs already-OCRed documents again. A PDF that opens
@@ -49,11 +49,20 @@ name beside it (never over an existing one).
    check of step 3 once more. A PDF with little text on *every* page is a
    picture: unless the OCR read more, it keeps its own pages, as the OCR's copy
    of one may be grey and coarse. A page lying on its side or on its head
-   gets its text in reading order. A code whose content no person reads -- a
+   gets its text in reading order.
+   So is a page whose text is **garbled**, however much there is of it: an
+   OCRed one where less than 65% of the letters and digits stand in words (a
+   drawing's title block lying on its side, read as level lines), or one stored
+   as glyph numbers or in a private alphabet (`&RQWDFW` for "Contact": the PDF's
+   font names no letters). Where macOS reads more words than the page has, its
+   text takes that text's place -- the old one stays in the page, marked to be
+   read as nothing (an empty `/ActualText`); Preview may still find it --, else
+   the lines the page lacks are added. A code whose content no person reads -- a
    stamp's, some parcel services' -- adds nothing. When macOS cannot read a
    page, the run says so and the OCR's result stands.
 5. **It is marked**: my-ocr writes `FineReader (my-ocr: OCR by DEVONthink/ABBYY)`,
    or `... by DEVONthink/ABBYY and macOS)` when the second pass added text,
+   or `(my-ocr: garbled pages read again by macOS)` when it had such pages,
    into the PDF Producer (DEVONthink leaves it empty). That mark is how
    my-scan, and every later run, knows the document is done. The tag is a qpdf
    JSON round trip -- the page content is copied through untouched -- and is
@@ -65,14 +74,22 @@ name beside it (never over an existing one).
    timestamps and extended attributes (including Finder tags); so does a
    no-text PDF marked in place.
 
-Every document ends in exactly one of four outcomes, each reported:
+**A document that has text already** is OCRed only with `--force`, one with
+garbled pages excepted: macOS reads those (3 to 8 s a page), steps 5 and 6
+follow, and DEVONthink, which would draw every page anew, is not asked. The
+mark says it was done, also when macOS found nothing its text had not: once.
+A PDF nobody OCRed counts as garbled only for its glyph numbers -- a table
+holds few words, and is what its author wrote.
+
+Every document ends in exactly one of five outcomes, each reported:
 
 | outcome | what it means | where the document is |
 |---|---|---|
 | OCRed | the searchable PDF is in place | where it was |
+| read again | it had text, garbled on some pages: what macOS read there is in it | where it was |
 | no text | neither reader finds any -- a photograph, a blank page | a PDF original is **kept** and marked `FineReader (my-ocr: no text found by DEVONthink/ABBYY nor macOS -- original kept)`, so no later run OCRs it again; for a picture, the OCR's PDF |
 | REFUSED | the result failed the check -- the original was NOT replaced; you get a notification | `--move-failed-to` / `MOVE_FAILED_TO`, else where it was; the result is in the Trash, named `<name>.my-ocr-result.pdf` |
-| FAILED | DEVONthink could not OCR it; or it found no text and macOS could not read the pages again | the same |
+| FAILED | DEVONthink could not OCR it; or it found no text and macOS could not read the pages again | the same; one that has its text, macOS failing on its garbled pages, stays where it was |
 
 No text is not a failure: the checks are the evidence that the OCR ran
 correctly, and a page with nothing on it is a finding about the document. It is

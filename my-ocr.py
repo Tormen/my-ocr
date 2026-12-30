@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import IO, Callable, Dict, Final, List, Literal, NoReturn, Optional, Sequence, Tuple, cast
 
 SCRIPT_NAME: Final = "my-ocr"
-SCRIPT_VERSION: Final = "1.8"
+SCRIPT_VERSION: Final = "1.9"
 SCRIPT_COMMIT: Final = "eef83a8"
 REPOSITORY: Final = "Tormen/my-ocr"      # whose tags --version may read as releases
 
@@ -61,6 +61,11 @@ PRODUCER_OCRED: Final = f"{PRODUCER_TAG} (my-ocr: OCR by DEVONthink/ABBYY)"
 SECOND_READER: Final = "macOS"
 PRODUCER_BOTH: Final = f"{PRODUCER_TAG} (my-ocr: OCR by DEVONthink/ABBYY and {SECOND_READER})"
 PRODUCER_NOTEXT: Final = f"{PRODUCER_TAG} (my-ocr: no text found by DEVONthink/ABBYY nor {SECOND_READER} -- original kept)"
+# Pages whose stored text is no language (garbled) were read once more: whatever
+# that gave, the document is done -- the bad text stays beneath, and would send
+# it round again.
+READ_AGAIN: Final = "read again"
+PRODUCER_AGAIN: Final = f"{PRODUCER_TAG} (my-ocr: garbled pages {READ_AGAIN} by {SECOND_READER})"
 
 # what `file --brief` starts with for a document my-ocr can OCR
 INPUT_TYPES: Final = ("PDF", "JPEG", "PNG", "TIFF")
@@ -820,6 +825,56 @@ READS_MORE: Final = 1.5             # how much more macOS must have read for its
 READER_BATCH: Final = 8             # pages per osascript call
 READER_LONG_EDGE: Final = 4000      # pixels a page is rendered to: 340 dpi for A4
 
+# A page may hold a text, plenty of it, that nobody can search. Two kinds:
+#   scrambled  a PDF whose font lacks the table from its glyphs to letters
+#              gives the glyphs' numbers: "&RQWDFW" for "Contact", control
+#              characters where the blanks are; or signs of a private alphabet
+#   garbled    the OCR took print lying on its side -- a drawing's title block,
+#              its measures -- for level lines: "gggs 8 1 O Z"
+# my-docs has the same three (SIGN, words_read, garbled) to find such documents.
+SIGN: Final = re.compile("[\x01-\x08\x0e-\x1f\x7f-\x9f\ue000-\uf8ff\ufffd]")
+SCRAMBLED_LEAST: Final = 30         # characters scrambled: fewer is a logo, a bullet
+SCRAMBLED_SHARE: Final = 0.25       # .. and this share of the page
+GARBLED_LEAST: Final = 100          # letters and digits an OCRed page needs to be judged
+GARBLED_SHARE: Final = 0.65         # .. less than this share of them in words: garbled. Of 15 such pages looked at, macOS read lines missing on all
+
+
+def words_read(text: str) -> List[str]:
+    """TEXT's words a person can read: three letters or digits or more -- not one sign four times on end (a hatched
+    wall is "RRRRRR"), and nothing scrambled."""
+    if SIGN.search(text):
+        text = " ".join(w for w in re.split(r"[ \t\r\n\f]+", text) if not SIGN.search(w))
+    return [w for w in re.findall(r"[^\W_]{3,}", text) if not re.search(r"(.)\1\1\1", w)]
+
+
+def garbled(page: str, ocred: bool) -> bool:
+    """Is PAGE's text one nobody can search? Bullets of a private alphabet before a word are none; short words and
+    lone digits count against an OCRed page only: a PDF made of text holds what its author wrote, tables too."""
+    if SIGN.search(page):
+        bad = 0
+        for w in re.split(r"[ \t\r\n\f]+", page):
+            if SIGN.search(w):
+                core = re.sub(rf"^{SIGN.pattern}+|{SIGN.pattern}+$", "", w)
+                bad += len(w) if SIGN.search(core) or (not core and len(w) >= 4) else 0
+        if bad >= SCRAMBLED_LEAST and bad >= SCRAMBLED_SHARE * len("".join(page.split())):
+            return True
+    if not ocred:
+        return False
+    letters = sum(map(len, re.findall(r"[^\W_]+", page)))
+    return letters >= GARBLED_LEAST and sum(map(len, words_read(page))) < GARBLED_SHARE * letters
+
+
+def lines_missing(lines: Sequence[Words], text: str) -> List[Words]:
+    """LINES, read on a garbled page, without those TEXT, the page's own, has: most of their words are in it."""
+    have = {w.lower() for w in words_read(text)}
+    out: List[Words] = []
+    for one in lines:
+        words = words_read(one.text)
+        if sum(len(w) for w in words if w.lower() not in have) * 2 > sum(map(len, words)):
+            out.append(one)
+    return out
+
+
 # One argument per picture; one JSON object per picture comes back:
 #   lines  [text, 6 numbers]            the page turned the way most of it reads
 #   codes  [text or null, base64 of a QR code's raw bytes, its version, 6 numbers]
@@ -1064,69 +1119,119 @@ class Second:
 
     made: Optional[Path] = None
     said: str = ""
+    failed: bool = False
+    again: bool = False                 # pages with a garbled text were among those it read
 
 
-def page_chars(tools: Dict[str, str], doc: Path) -> List[int]:
-    """How many characters of text each page holds; [] when nothing says."""
+def page_texts(tools: Dict[str, str], doc: Path) -> List[str]:
+    """Each page's text; [] when nothing says."""
     r = _run([tools["pdftotext"], str(doc), "-"])
     count = pdf_facts(tools, doc).pages
     if r.returncode != 0 or count is None:
         return []
-    have = [len("".join(p.split())) for p in r.stdout.split("\f")]
-    return (have + [0] * count)[:count]
+    return (r.stdout.split("\f") + [""] * count)[:count]
 
 
-def second_reader(tools: Dict[str, str], doc: Path, wd: Path) -> Second:
-    """Read the pages of `doc` that hold (almost) no text once more, with
-    macOS, and lay what it found over them, invisible. `doc` itself is never
-    written. The OCR's result stands whatever happens here: a failure is said,
-    and the document goes on without the second reading."""
-    have = page_chars(tools, doc)
-    if not have:
-        return Second(said="macOS did not read it again: its text cannot be looked at")
-    thin = [n for n, chars in enumerate(have, 1) if chars < THIN_PAGE]
+def readable(texts: Sequence[str]) -> int:
+    """How many letters and digits of TEXTS stand in words a person can read."""
+    return sum(len(w) for x in texts for w in words_read(x))
+
+
+def text_hidden(tools: Dict[str, str], doc: Path, pages: Sequence[int], out: Path) -> bool:
+    """DOC as OUT, the text its PAGES have left out by whoever reads it, none of what is seen changed: their contents
+    stand in a span that says "read nothing here" (/ActualText, empty). A garbled text would else stand between the lines
+    read for it, word by word. False: qpdf could not."""
+    import base64
+    import json
+    r = _run([tools["qpdf"], "--json=2", "--json-key=qpdf", "--json-key=pages", str(doc)], timeout=300)
+    if r.returncode not in _QPDF_OK:
+        return False
+    try:
+        d = json.loads(r.stdout)
+        header, objs = d["qpdf"]
+        first = int(header["maxobjectid"]) + 1
+        header["maxobjectid"] = first + 1
+        change: Dict[str, object] = {f"obj:{first + k} 0 R": {"stream": {"data": base64.b64encode(x).decode(), "dict": {}}}
+                  for k, x in enumerate((b"/Span <</ActualText ()>> BDC\n", b"\nEMC\n"))}
+        for name in {f"obj:{d['pages'][n - 1]['object']}" for n in pages}:
+            held = objs[name]["value"].get("/Contents", [])
+            while isinstance(held, str) and isinstance(objs[f"obj:{held}"].get("value"), (list, str)):
+                held = objs[f"obj:{held}"]["value"]            # the list of a page's streams, kept as an object of its own
+            objs[name]["value"]["/Contents"] = [f"{first} 0 R", *(held if isinstance(held, list) else [held]), f"{first + 1} 0 R"]
+            change[name] = objs[name]
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return False
+    js = out.with_suffix(".json")
+    js.write_text(json.dumps({"version": 2, "qpdf": [header, change]}), encoding="utf-8")
+    return _run([tools["qpdf"], str(doc), f"--update-from-json={js}", str(out)], timeout=300).returncode in _QPDF_OK
+
+
+def second_reader(tools: Dict[str, str], doc: Path, wd: Path, only_garbled: Optional[bool] = None) -> Second:
+    """Read the pages of `doc` that hold (almost) no text, or a garbled one,
+    once more, with macOS, and lay what it found over them, invisible. `doc`
+    itself is never written. The OCR's result stands whatever happens here: a
+    failure is said, and the document goes on without the second reading.
+    `only_garbled`, for a document that has its text (judge): the garbled
+    pages alone -- True: an OCR's text, False: its author's."""
+    texts = page_texts(tools, doc)
+    if not texts:
+        return Second(said="macOS did not read it again: its text cannot be looked at", failed=True)
+    have = [len("".join(x.split())) for x in texts]
+    odd = {n for n, x in enumerate(texts, 1) if garbled(x, only_garbled is not False)}
+    look = [n for n, chars in enumerate(have, 1) if n in odd or (only_garbled is None and chars < THIN_PAGE)]
     layer: List[Tuple[Tuple[int, int], Sequence[Words]]] = []
     pages: List[int] = []
+    instead: List[int] = []             # the garbled ones whose text macOS's takes the place of
     lines = codes = 0
     try:
-        for k in range(0, len(thin), READER_BATCH):
+        for k in range(0, len(look), READER_BATCH):
             pictures: List[Path] = []
-            for n in thin[k:k + READER_BATCH]:
+            for n in look[k:k + READER_BATCH]:
                 stem = wd / f"page{n}"         # a .ppm, not PNG: 0.5 s a page instead of 6
                 if _run([tools["pdftoppm"], "-q", "-cropbox", "-f", str(n), "-l", str(n), "-singlefile", "-scale-to",
                          str(READER_LONG_EDGE), str(doc), str(stem)], timeout=300).returncode != 0:
                     raise ValueError(f"page {n} cannot be drawn")
                 pictures.append(stem.with_suffix(".ppm"))
-            for n, picture, page in zip(thin[k:k + READER_BATCH], pictures, read_pictures(pictures)):
+            for n, picture, page in zip(look[k:k + READER_BATCH], pictures, read_pictures(pictures)):
                 with picture.open("rb") as f:       # "P6", then "<width> <height>"
                     wide, high = [f.readline(), f.readline()][1].split()
                 picture.unlink()
-                # what the OCR read stays; macOS's lines are added only when it read clearly more
-                more = sum(len("".join(w.text.split())) for w in page.lines) > READS_MORE * have[n - 1]
-                words = [w for w in (page.lines if more else ()) if sum(ch.isalnum() for ch in w.text) >= 2]
+                # what the page has stays; macOS's lines are added where it read clearly more. A garbled text
+                # goes once macOS read more, else the lines it lacks are added
+                known, seen = readable([texts[n - 1]]), readable([w.text for w in page.lines])
+                if n in odd and seen > known:
+                    instead.append(n)
+                    new: Sequence[Words] = page.lines
+                elif n in odd:
+                    new = lines_missing(page.lines, texts[n - 1])
+                else:
+                    new = page.lines if not known or seen > READS_MORE * known else ()
+                words = [w for w in new if sum(ch.isalnum() for ch in w.text) >= 2]
                 words += [row for c in page.codes for row in in_rows(c)]
                 if sum(ch.isalnum() for w in words for ch in w.text) < 3:
                     continue
-                lines += len(page.lines) if more else 0
+                lines += len(new)
                 codes += len(page.codes)
                 pages.append(n)
                 layer.append(((int(wide), int(high)), words))
         if not pages:
-            return Second()
-        over, new = wd / "words.pdf", wd / "read.pdf"
+            return Second(again=bool(odd))
+        over, bare, made = wd / "words.pdf", wd / "bare.pdf", wd / "read.pdf"
+        if instead and not text_hidden(tools, doc, instead, bare):
+            raise ValueError("qpdf could not take its garbled text out")
         over.write_bytes(words_pdf(layer))
-        rc = _run([tools["qpdf"], str(doc), "--overlay", str(over), f"--to={','.join(map(str, pages))}", "--from=1-z", "--",
-                   str(new)], timeout=300).returncode
+        rc = _run([tools["qpdf"], str(bare if instead else doc), "--overlay", str(over), f"--to={','.join(map(str, pages))}", "--from=1-z", "--",
+                   str(made)], timeout=300).returncode
         if rc not in _QPDF_OK:
             raise ValueError(f"qpdf could not add its text (exit {rc})")
-        v = verify_result(tools, new, len(have))
-        if not v.usable or text_chars(tools, new) <= sum(have):
+        v = verify_result(tools, made, len(have))
+        if not v.usable or text_chars(tools, made) <= sum(have) and readable(page_texts(tools, made)) <= readable(texts):
             raise ValueError(f"the document with its text is not usable: {v.why or 'the text cannot be read back'}")
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
-        return Second(said=f"macOS could not read it again: {e}")
+        return Second(said=f"macOS could not read it again: {e}", failed=True)
     found = " and ".join(f"{n} {what}{'' if n == 1 else 's'}" for n, what in ((lines, "line"), (codes, "code")) if n)
-    return Second(new, f"macOS read {found} the OCR had missed, on page{'' if len(pages) == 1 else 's'} "
-                       f"{', '.join(map(str, pages[:10]))}{', ...' if len(pages) > 10 else ''}")
+    return Second(made, f"macOS read {found} {'the OCR had missed' if only_garbled is not False else 'its text had not'}, on page{'' if len(pages) == 1 else 's'} "
+                       f"{', '.join(map(str, pages[:10]))}{', ...' if len(pages) > 10 else ''}", again=bool(odd))
 
 
 # --- 3. DEVONthink's settings ------------------------------------------------
@@ -1260,7 +1365,7 @@ def quarantine(s: Settings, path: Path) -> str:
 
 # --- 4. one document --------------------------------------------------------
 
-Outcome = Literal["ocred", "notext", "refused", "failed"]
+Outcome = Literal["ocred", "again", "notext", "refused", "failed"]
 
 
 @dataclass(frozen=True)
@@ -1358,11 +1463,27 @@ def markings_drawn(tools: Dict[str, str], copy: Path, wd: Path) -> Path:
     return copy
 
 
-def ocr_one(run: Run, original: Path, kind: str, pages_in: Optional[int]) -> Done:
-    """OCR one document, and leave it in exactly one of four states.
+def read_again(run: Run, original: Path, copy: Path, wd: Path, ocred: bool) -> Done:
+    """The garbled pages of ORIGINAL -- one that has its text, an OCR's where OCRED -- read by macOS, on COPY. The pages
+    stay its own: DEVONthink would draw each anew, a letter as a picture of itself. ORIGINAL stays as it is, and where it
+    is, when that fails."""
+    second = second_reader(run.tools, copy, wd, only_garbled=ocred)
+    if second.failed:
+        return Done("failed", original, f"{second.said} -- the document stays as it is")
+    if second.made is None:
+        why = tag_producer(run.tools, original, PRODUCER_AGAIN)
+        return Done("failed", original, f"it could not be marked as read again ({why})") if why else Done(
+            "again", original, "macOS reads nothing its text has not -- marked as done")
+    why = tag_producer(run.tools, second.made, PRODUCER_AGAIN) or install(second.made, original, original)
+    return Done("failed", original, f"the result could not be put in place: {why}") if why else Done("again", original, second.said)
+
+
+def ocr_one(run: Run, item: Item) -> Done:
+    """OCR one document, and leave it in exactly one of five states.
 
     DEVONthink only ever sees a COPY in my-ocr's work folder. The original is
     touched once, at the very end, after the result has passed the check."""
+    original, kind, pages_in = item.path, item.kind, item.pages
     run.n += 1
     wd = run.work / str(run.n)
     out = wd / "out"
@@ -1379,6 +1500,8 @@ def ocr_one(run: Run, original: Path, kind: str, pages_in: Optional[int]) -> Don
                                             f"{quarantine(run.s, original)}")
         os.replace(str(free), str(copy))
         OUT.det(f"    > '{original.name}' was protected against changes by its publisher: its searchable copy is not")
+    if item.again is not None:
+        return read_again(run, original, copy, wd, ocred=item.again)
 
     a = ask_devonthink(run, markings_drawn(run.tools, copy, wd) if kind == "PDF" else copy, out)
     # DEVONthink puts its own copy of the copy into the Trash, twice a document:
@@ -1422,10 +1545,10 @@ def ocr_one(run: Run, original: Path, kind: str, pages_in: Optional[int]) -> Don
     # photograph: its pages stay the original's own, as the OCR's copy may be
     # grey and coarse (6.6 MB became 0.3), and macOS's words go over them --
     # unless the OCR read more.
-    read = page_chars(run.tools, result)
-    picture = kind == "PDF" and max(read, default=0) < THIN_PAGE
+    read = page_texts(run.tools, result)
+    picture = kind == "PDF" and all(len("".join(x.split())) < THIN_PAGE for x in read)
     second = second_reader(run.tools, copy if picture else result, wd)
-    if picture and second.made is not None and text_chars(run.tools, second.made) < sum(read):
+    if picture and second.made is not None and readable(page_texts(run.tools, second.made)) < readable(read):
         second = second_reader(run.tools, result, wd)
     if second.said:
         OUT.msg(f"    > {second.said} ('{original.name}')")
@@ -1444,8 +1567,8 @@ def ocr_one(run: Run, original: Path, kind: str, pages_in: Optional[int]) -> Don
             return Done("notext", original, "neither the OCR nor macOS finds text -- the original was kept and marked as done")
         OUT.msg(f"    > could not mark the original ({why}) -- keeping the OCR result instead")
 
-    why = tag_producer(run.tools, result, PRODUCER_NOTEXT if v.no_text else PRODUCER_OCRED if second.made is None
-                       else PRODUCER_BOTH)
+    why = tag_producer(run.tools, result, PRODUCER_NOTEXT if v.no_text else PRODUCER_AGAIN if second.again
+                       else PRODUCER_OCRED if second.made is None else PRODUCER_BOTH)
     if why:
         trashed = trash(result, spoil)
         where = quarantine(run.s, original)
@@ -1470,7 +1593,9 @@ Skip = Literal["dir", "marker", "type", "unreadable", "already", "locked", "encr
 
 @dataclass(frozen=True)
 class Item:
-    """One name the run was given, judged: OCR it (kind, pages), or skip it (why)."""
+    """One name the run was given, judged: OCR it (kind, pages), have its
+    garbled pages read again (again: True an OCR's text, False its author's),
+    or skip it (why)."""
 
     given: str
     path: Path
@@ -1478,6 +1603,7 @@ class Item:
     pages: Optional[int] = None
     skip: Optional[Skip] = None
     detail: str = ""
+    again: Optional[bool] = None
 
 
 def judge(s: Settings, tools: Dict[str, str], given: str, seen: Dict[str, str], force: bool) -> Item:
@@ -1504,9 +1630,15 @@ def judge(s: Settings, tools: Dict[str, str], given: str, seen: Dict[str, str], 
     if not f.parses:
         return Item(given, p, skip="unreadable", detail="pdfinfo does not read it")
     # CONTAINS, not equals: "FineReader (my-ocr: ...)" is already done too --
-    # but a document without any text only once BOTH readers have seen it
-    if PRODUCER_TAG in f.producer and not force and (SECOND_READER in f.producer or text_chars(tools, p) > 0):
-        return Item(given, p, skip="already", detail=f.producer)
+    # but a document without any text only once BOTH readers have seen it, and
+    # one with garbled pages only once these were read again
+    ocred = PRODUCER_TAG in f.producer
+    if not force:
+        texts = page_texts(tools, p)
+        if READ_AGAIN not in f.producer and any(garbled(x, ocred) for x in texts):
+            return Item(given, p, kind="PDF", pages=f.pages, again=ocred)
+        if ocred and (SECOND_READER in f.producer or any(x.strip() for x in texts)):
+            return Item(given, p, skip="already", detail=f.producer)
     return Item(given, p, kind="PDF", pages=f.pages)
 
 
@@ -1626,12 +1758,13 @@ def interactive() -> bool:
 
 
 def summary(t: Tally) -> List[str]:
-    k: Dict[str, List[Done]] = {o: [d for d in t.done if d.outcome == o] for o in ("ocred", "notext", "refused", "failed")}
+    k: Dict[str, List[Done]] = {o: [d for d in t.done if d.outcome == o] for o in ("ocred", "again", "notext", "refused", "failed")}
     sk: Dict[str, int] = {}
     for i in t.skipped:
         sk[i.skip or ""] = sk.get(i.skip or "", 0) + 1
     total = len(t.done) + len(t.skipped)
-    lines = [f">RESULT< {total} file(s): {len(k['ocred'])} OCRed, {len(k['notext'])} with no text, "
+    lines = [f">RESULT< {total} file(s): {len(k['ocred'])} OCRed, "
+             + (f"{len(k['again'])} read again, " if k["again"] else "") + f"{len(k['notext'])} with no text, "
              f"{len(k['refused'])} refused, {len(k['failed'])} failed, {len(t.skipped)} skipped"]
     if t.skipped:
         names = {"already": "already OCRed", "type": "not a PDF/JPEG/PNG/TIFF", "unreadable": "unreadable",
@@ -1681,9 +1814,11 @@ def cmd_ocr(s: Settings, c: Cli) -> int:
             (t.skipped if it.skip else items).append(it)
             if it.skip:
                 OUT.det(f"    > skip {n}: {it.skip}{' (' + it.detail + ')' if it.detail else ''}")
-        OUT.msg(f" >>> {len(items)} of {len(names)} file(s) to OCR with DEVONthink"
+        again = sum(1 for it in items if it.again is not None)
+        OUT.msg(f" >>> {len(items) - again} of {len(names)} file(s) to OCR with DEVONthink"
+                + (f", {again} with garbled pages to read again with macOS" if again else "")
                 + (f" ({len(t.skipped)} skipped)" if t.skipped else ""))
-        if items:
+        if len(items) > again:
             phase("clearing DEVONthink's my-ocr group")
             a = osa(_AS_SWEEP, [], 120)
             if not a.ok:
@@ -1697,19 +1832,19 @@ def cmd_ocr(s: Settings, c: Cli) -> int:
             write_owner(mutex, f"{it.path.name} ({k}/{len(items)})")
             started = time.monotonic()
             try:
-                d = ocr_one(run, it.path, it.kind, it.pages)
+                d = ocr_one(run, it)
             except StopRun as e:
                 stop = e
                 break
             t.done.append(d)
-            word = {"ocred": "OCRed", "notext": "no text", "refused": "REFUSED", "failed": "FAILED"}[d.outcome]
-            OUT.msg(f" >>> {word}: {d.path}  [{time.monotonic() - started:.0f}s]" + (f"\n    > {d.detail}" if d.detail and d.outcome in ("refused", "failed") else ""))
+            word = {"ocred": "OCRed", "again": "read again", "notext": "no text", "refused": "REFUSED", "failed": "FAILED"}[d.outcome]
+            OUT.msg(f" >>> {word}: {d.path}  [{time.monotonic() - started:.0f}s]" + (f"\n    > {d.detail}" if d.detail and d.outcome in ("again", "refused", "failed") else ""))
     finally:
         shutil.rmtree(work, ignore_errors=True)
         release_mutex(mutex)
     for line in summary(t):
         OUT.msg(line)
-    last = next((d.path for d in reversed(t.done) if d.outcome in ("ocred", "notext")), None)
+    last = next((d.path for d in reversed(t.done) if d.outcome in ("ocred", "again", "notext")), None)
     if last is not None and (s.reveal == "always" or (s.reveal == "auto" and interactive())):
         if subprocess.run(["/usr/bin/open", "-R", str(last)]).returncode == 0:
             OUT.det(f"    > revealed {last} in the Finder")
@@ -1872,21 +2007,29 @@ photographed parcel, a QR code -- is read again by macOS itself, on this Mac:
 its text, and what its QR and bar codes say, are laid over the page unseen.
 A PDF with little text on every page -- a picture -- keeps its own pages.
 
+A page whose text nobody can search is read again by macOS as well: print
+lying on its side that an OCR took for level lines, or letters a PDF stores
+as mere numbers. A document that has text is judged by it, OCRed before or
+not: its garbled pages alone are read, the others and everything seen stay as
+they are, and DEVONthink is not asked.
+
 <FILE>s come from the command line and --file; from stdin only when neither
 names any. Skipped, and left where they are: documents already OCRed (their
-PDF Producer contains "{PRODUCER_TAG}"; one without any text is read again
-until macOS has seen it, too), those that open with a password only
+PDF Producer contains "{PRODUCER_TAG}"; one without any text, or with a
+garbled one, is read again until macOS has seen it, too), those that open with a password only
 (listed), names matching NO_OCR_FILENAME_PATTERNS, folders, other file types. A
 PDF that opens for everybody but is protected against changes is OCRed; the
 searchable PDF is no longer protected.
 
 The outcome of each document:
   OCRed     the searchable PDF is in its place
+  read again  the text macOS read on its garbled pages is in it
   no text   neither reader finds any (a photograph, a blank page): a PDF
             original is KEPT and marked as done, so no later run OCRs it again
   REFUSED   the result failed the check -- the original was NOT replaced
   FAILED    DEVONthink could not OCR it -- or it found no text and macOS could
-            not read the pages again
+            not read the pages again; or macOS could not read garbled pages
+            (that document stays where it is)
 REFUSED and FAILED documents move to MOVE_FAILED_TO / --move-failed-to when
 one is set, and otherwise stay where they are. One OCR runs at a time: a
 second run waits for its turn. DEVONthink gets OCR_TIMEOUT seconds per
@@ -2622,6 +2765,103 @@ def t_marked_without_text_is_read_again(t: T) -> None:
     t.check("2 already OCRed" in out, f"with a text, by whichever reader, it is done: {out}")
 
 
+_LIFTED: Final = "".join(chr(ord(c) - 29) if c != "\n" else c for c in "Certificat d'assurance\nLe contrat de Jane Doe est valable\n") * 3
+
+
+def t_garbled(t: T) -> None:
+    """What stands on real pages (2026-12-30): glyph numbers for letters, a private alphabet, a drawing's title block
+    lying on its side read as level lines -- and what looks like them and is a good text."""
+    block = "gggs 8 1 O Z RRRRRRNRNR 0J Xi WJ X LU t O N O b un 2000000060000066 o g 0 U 0 Z w h o r S888 5 05 A s g M 0 N un " * 2
+    prose = "Rechnung vom 3. Mai: wir danken für Ihren Einkauf und liefern die Ware bis Freitag. " * 4
+    table = "1 2 3 4 5 6 7 8 9 10 11 12 " * 12
+    for name, page, ocred, want in (
+            ("glyph numbers", _LIFTED, False, True), ("beside as much good text", _LIFTED + prose[:300], False, True),
+            ("a private alphabet", "\ue012\ue013\ue014\ue015\ue016 \ue022\ue023\ue024\ue025 " * 6, False, True),
+            ("a drawing the OCR read", "erstellt mit Innoplus " + block, True, True), ("prose", prose, True, False),
+            ("bullets", "\uf0b7 first \uf0b7 second \uf0b7Third " * 30, False, False), ("a logo", prose + "\ue012\ue013\ue014\ue015\ue016", False, False),
+            ("an author's table", table, False, False), ("a short page", "8 1 O Z", True, False), ("", "", True, False)):
+        t.check(garbled(page, ocred) is want, f"{name}: {'not ' if want else ''}called garbled")
+    t.check(words_read("RRRRRRNR Trier 8 \x04FH und") == ["Trier", "und"], f"{words_read('RRRRRRNR Trier 8 FH und')}")
+
+
+def t_garbled_is_read_again(t: T) -> None:
+    """The real cases (2026-12-30, "This is text:" of a drawing's title block): a certificate that opens and prints well,
+    its text stored as glyph numbers, and a drawing the OCR had read as junk, marked as done. macOS reads the page, its
+    words take that text's place, every pixel stays, DEVONthink is not asked -- and once done it is done."""
+    import json
+    tools = required_tools()
+
+    def drawn(p: Path) -> bytes:
+        return subprocess.run([tools["pdftoppm"], "-r", "50", str(p)], capture_output=True).stdout
+
+    def paper(name: str, stored: str, producer: str) -> Path:
+        plain, over, to = t_mkpdf(t.dir / "plain.pdf", 2, producer, text="Seen"), t.dir / "over.pdf", t.dir / name
+        rows = [Words(x, (.05, .9 - k * .05, .95, .9 - k * .05, .05, .93 - k * .05)) for k, x in enumerate(stored.splitlines())]
+        over.write_bytes(words_pdf([((3000, 2000), rows)]))
+        _run([tools["qpdf"], str(plain), "--overlay", str(over), "--to=2", "--", str(to)])
+        return to
+    junk = "gggs 8 1 O Z RRRRRRNRNR 0J Xi WJ X LU t\nO N O b un 2000000060000066 o g 0 U 0 Z w\nh o r S888 5 05 A s g M 0 N un 8 9 7 J\n"
+    junk += "K 1 2 7 X Y 5 8 9 O P 4 3 2 U I 7 T R\n2 8 M N B V 5 X 7 L K J 9 G F D 6 A P\n"
+    letters = "".join(chr(0xE000 + ord(c)) if c not in " \n" else c for c in "Certificat d'assurance\nLe contrat de Jane Doe\nest valable en 2021\n")
+    for name, stored, producer in (("certificate.pdf", letters, "Some Writer"), ("drawing.pdf", junk, PRODUCER_OCRED)):
+        doc = paper(name, stored, producer)
+        before, seen = doc.read_bytes(), drawn(doc)
+        t.check(garbled(page_texts(tools, doc)[1], producer != "Some Writer"), f"{name}: the fixture is garbled: {page_texts(tools, doc)}")
+        (t.dir / "engine.calls").unlink(missing_ok=True)
+        lines = [["Schottler GmbH Energietechnik, Certificat Jane Doe valable", *_FLAT], ["Neuer Bahnhof 10", .1, .3, .6, .3, .1, .35]]
+        (t.dir / "reader.plan").write_text(json.dumps([{"lines": lines, "codes": []}]), encoding="utf-8")
+        rc, out, errs = t.ocr(str(doc))
+        text = page_texts(tools, doc)
+        t.check(rc == 0 and "0 OCRed, 1 read again, 0 with no text" in out and "macOS read 2 lines" in out and "on page 2" in out, f"{name}: said: {out}{errs}")
+        t.check([c.split()[0] for c in t.calls("engine")] == ["read"], f"{name}: macOS alone, one page: {t.calls('engine')}")
+        t.check("Seen" in text[0] and " ".join(text[1].split()) == "Schottler GmbH Energietechnik, Certificat Jane Doe valable Neuer Bahnhof 10",
+                f"{name}: its words stand alone: {text}")
+        t.check(drawn(doc) == seen and t.producer(doc) == PRODUCER_AGAIN, f"{name}: looks as it did, marked: {t.producer(doc)!r}")
+        t.check((t.dir / "Trash" / name).read_bytes() == before, f"{name}: the original is in the Trash")
+        rc, out, _ = t.ocr(str(doc))
+        t.check("1 already OCRed" in out, f"{name}: once: {out}")
+
+
+def t_garbled_keeps_the_better(t: T) -> None:
+    """Where macOS reads less than a garbled page has, that stays and only what it lacks is added; where it reads nothing,
+    or fails, nothing is lost -- a failure moves no document and leaves no mark."""
+    import json
+    tools = required_tools()
+    stored = "Kaufvertrag Wohnung Paulineum Karree Trier Notar\n" + "8 1 O Z 0J Xi WJ X LU t O N O b un o g 0 U\n" * 3
+    said: Dict[str, object] = {"adds.pdf": [{"lines": [["Kaufvertrag Wohnung", *_FLAT], ["Tiefgarage", .1, .3, .6, .3, .1, .35]], "codes": []}], "empty.pdf": [{"lines": [], "codes": []}]}
+    for name in ("adds.pdf", "empty.pdf", "fails.pdf"):
+        doc = t.dir / name
+        doc.write_bytes(words_pdf([((3000, 2000), [Words(x, (.05, .9 - k * .1, .95, .9 - k * .1, .05, .95 - k * .1)) for k, x in enumerate(stored.splitlines())])]))
+        tag_producer(tools, doc, PRODUCER_OCRED)
+        before = doc.read_bytes()
+        (t.dir / "reader.plan").write_text(json.dumps(said[name]) if name in said else "fail", encoding="utf-8")
+        rc, out, errs = t.run(["--config", str(t.config(f'MOVE_FAILED_TO="{t.dir}/failed"\n')), str(doc)])
+        text = " ".join(page_texts(tools, doc)[0].split()) if doc.exists() else "moved away"
+        t.check(rc == 0 and "Kaufvertrag Wohnung Paulineum" in text and text.count("Kaufvertrag") == 1, f"{name}: what it had stays: {text} {errs}")
+        t.check(("Tiefgarage" in text) == (name == "adds.pdf"), f"{name}: {text}")
+        if name == "fails.pdf":
+            t.check("1 failed" in out and "no such luck" in out and doc.read_bytes() == before, f"it stays as it was: {out}")
+        else:
+            t.check("1 read again" in out and t.producer(doc) == PRODUCER_AGAIN, f"{name}: done: {out}")
+            t.check(garbled(page_texts(tools, doc)[0], True) and "1 already OCRed" in t.ocr(str(doc))[1], f"{name}: garbled still, and read again once")
+
+
+def t_garbled_after_the_ocr(t: T) -> None:
+    """A new scan whose OCR gives junk, more characters of it than a page read twice before (400): macOS's words take its
+    place at once, and the next run does not come back to it."""
+    import json
+    scan = t_mkpdf(t.dir / "plan.pdf", 1, "S", text="")
+    rows = [Words("8 1 O Z 0J Xi WJ X LU t O N O b un o g 0 U 9 9 1 M N 7 K", (.05, .95 - k * .05, .95, .95 - k * .05, .05, .98 - k * .05)) for k in range(16)]
+    (t.dir / "res.pdf").write_bytes(words_pdf([((3000, 2000), rows)]))
+    t.check(text_chars(required_tools(), t.dir / "res.pdf") > THIN_PAGE, "more than a thin page")
+    t.plan("ok " + str(t.dir / "res.pdf"))
+    (t.dir / "reader.plan").write_text(json.dumps([{"lines": [["Neuer Bahnhof 10-12, Salmtal", *_FLAT]], "codes": []}]), encoding="utf-8")
+    rc, out, errs = t.ocr(str(scan))
+    text = " ".join(page_texts(required_tools(), scan)[0].split())
+    t.check(rc == 0 and "1 OCRed" in out and text == "Neuer Bahnhof 10-12, Salmtal", f"{text!r} {out}{errs}")
+    t.check(t.producer(scan) == PRODUCER_AGAIN and "1 already OCRed" in t.ocr(str(scan))[1], f"done: {t.producer(scan)!r}")
+
+
 def t_second_reader_fails(t: T) -> None:
     """The OCR's text stands without the second reader; with no text at all
     nothing is marked as seen by both."""
@@ -3218,7 +3458,7 @@ def test_title(test: Callable[[T], None]) -> str:
 TESTS: Final[List[Callable[[T], None]]] = [
     t_verify_result, t_tag_in_place, t_qpdf_warnings_tagged, t_ocr_replaces_in_place, t_preserves_metadata, t_image_becomes_pdf, t_refused_rolls_back,
     t_no_text_keeps_original, t_second_reader_adds_what_was_missed, t_second_reader_only_for_thin_pages,
-    t_a_picture_keeps_its_pages, t_markings_stay, t_protected_is_read, t_marked_without_text_is_read_again, t_second_reader_fails, t_text_layer_reads_back, t_what_a_code_says, t_macos_really_reads,
+    t_a_picture_keeps_its_pages, t_markings_stay, t_protected_is_read, t_marked_without_text_is_read_again, t_garbled, t_garbled_is_read_again, t_garbled_keeps_the_better, t_garbled_after_the_ocr, t_second_reader_fails, t_text_layer_reads_back, t_what_a_code_says, t_macos_really_reads,
     t_engine_error_is_one_document, t_engine_unreachable_stops_untouched,
     t_no_addon_refuses_untouched,
     t_timeout_retry_resolves, t_timeout_twice_stops, t_original_never_absent, t_skips, t_stdin_only_when_no_names,
