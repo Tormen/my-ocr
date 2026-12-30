@@ -45,8 +45,8 @@ from pathlib import Path
 from typing import IO, Callable, Dict, Final, List, Literal, NoReturn, Optional, Sequence, Tuple, cast
 
 SCRIPT_NAME: Final = "my-ocr"
-SCRIPT_VERSION: Final = "1.6"
-SCRIPT_COMMIT: Final = "ecbbff9157"
+SCRIPT_VERSION: Final = "1.7"
+SCRIPT_COMMIT: Final = "08663681de"
 REPOSITORY: Final = "Tormen/my-ocr"      # whose tags --version may read as releases
 
 # The mark of a document that went through OCR. my-scan files a document only
@@ -444,18 +444,21 @@ def _run(argv: Sequence[str], timeout: float = 120) -> subprocess.CompletedProce
 
 @dataclass(frozen=True)
 class PdfFacts:
-    """What pdfinfo says about a file; parses=False when it does not read it."""
+    """What pdfinfo says about a file; parses=False when it does not read it.
+    `restricted`: it opens for everybody, its publisher forbids changes;
+    `locked`: it opens with its password only (parses is False then)."""
 
     parses: bool
     pages: Optional[int]
     producer: str
-    encrypted: bool
+    restricted: bool
+    locked: bool = False
 
 
 def pdf_facts(tools: Dict[str, str], path: Path) -> PdfFacts:
     r = _run([tools["pdfinfo"], str(path)])
     if r.returncode != 0:
-        return PdfFacts(False, None, "", False)
+        return PdfFacts(False, None, "", False, locked="password" in r.stderr)
     info: Dict[str, str] = {}
     for line in r.stdout.splitlines():
         k, sep, v = line.partition(":")
@@ -1366,6 +1369,16 @@ def ocr_one(run: Run, original: Path, kind: str, pages_in: Optional[int]) -> Don
     out.mkdir(parents=True)
     copy = wd / (f"my-ocr-{os.getpid()}-{run.n}." + ("pdf" if kind == "PDF" else original.suffix.lower().lstrip(".") or kind.lower()))
     shutil.copyfile(str(original), str(copy))
+    if kind == "PDF" and pdf_facts(run.tools, copy).restricted:
+        # it opens without a password: only its publisher's "no changes" stands
+        # in the way of a text layer
+        free = wd / "free.pdf"
+        r = _run([run.tools["qpdf"], "--decrypt", str(copy), str(free)], timeout=300)
+        if r.returncode not in _QPDF_OK:
+            return Done("failed", original, f"its protection against changes could not be lifted (qpdf: exit {r.returncode}) -- "
+                                            f"{quarantine(run.s, original)}")
+        os.replace(str(free), str(copy))
+        OUT.det(f"    > '{original.name}' was protected against changes by its publisher: its searchable copy is not")
 
     a = ask_devonthink(run, markings_drawn(run.tools, copy, wd) if kind == "PDF" else copy, out)
     # DEVONthink puts its own copy of the copy into the Trash, twice a document:
@@ -1452,7 +1465,7 @@ def ocr_one(run: Run, original: Path, kind: str, pages_in: Optional[int]) -> Don
 
 # --- 4. the inputs ----------------------------------------------------------
 
-Skip = Literal["dir", "marker", "type", "unreadable", "already", "encrypted", "encrypted-named", "twice"]
+Skip = Literal["dir", "marker", "type", "unreadable", "already", "locked", "encrypted-named", "twice"]
 
 
 @dataclass(frozen=True)
@@ -1484,12 +1497,12 @@ def judge(s: Settings, tools: Dict[str, str], given: str, seen: Dict[str, str], 
     if kind != "PDF":
         return Item(given, p, kind=kind, pages=1 if kind != "TIFF" else None)
     f = pdf_facts(tools, p)
+    if (f.restricted or f.locked) and re.search(r"___encrypted\.pdf$", p.name, re.IGNORECASE):
+        return Item(given, p, skip="encrypted-named")
+    if f.locked:
+        return Item(given, p, skip="locked")
     if not f.parses:
         return Item(given, p, skip="unreadable", detail="pdfinfo does not read it")
-    if f.encrypted:
-        if re.search(r"___encrypted\.pdf$", p.name, re.IGNORECASE):
-            return Item(given, p, skip="encrypted-named")
-        return Item(given, p, skip="encrypted")
     # CONTAINS, not equals: "FineReader (my-ocr: ...)" is already done too --
     # but a document without any text only once BOTH readers have seen it
     if PRODUCER_TAG in f.producer and not force and (SECOND_READER in f.producer or text_chars(tools, p) > 0):
@@ -1622,7 +1635,7 @@ def summary(t: Tally) -> List[str]:
              f"{len(k['refused'])} refused, {len(k['failed'])} failed, {len(t.skipped)} skipped"]
     if t.skipped:
         names = {"already": "already OCRed", "type": "not a PDF/JPEG/PNG/TIFF", "unreadable": "unreadable",
-                 "dir": "a folder", "marker": "marked no-OCR", "encrypted": "ENCRYPTED",
+                 "dir": "a folder", "marker": "marked no-OCR", "locked": "LOCKED by a password",
                  "encrypted-named": "encrypted (___encrypted)", "twice": "named twice"}
         lines.append(">RESULT<   skipped: " + ", ".join(f"{n} {names.get(w, w)}" for w, n in sorted(sk.items())))
     for d in k["notext"]:
@@ -1632,8 +1645,8 @@ def summary(t: Tally) -> List[str]:
     for d in k["failed"]:
         lines.append(f">RESULT<   FAILED: {d.path}\n>RESULT<           {d.detail}")
     for i in t.skipped:
-        if i.skip == "encrypted":
-            lines.append(f">RESULT<   ENCRYPTED, decrypt it and run again: {i.path}")
+        if i.skip == "locked":
+            lines.append(f">RESULT<   LOCKED, open it with its password and run again: {i.path}")
     return lines
 
 
@@ -1862,8 +1875,10 @@ A PDF with little text on every page -- a picture -- keeps its own pages.
 <FILE>s come from the command line and --file; from stdin only when neither
 names any. Skipped, and left where they are: documents already OCRed (their
 PDF Producer contains "{PRODUCER_TAG}"; one without any text is read again
-until macOS has seen it, too), encrypted ones (listed), names
-matching NO_OCR_FILENAME_PATTERNS, folders, other file types.
+until macOS has seen it, too), those that open with a password only
+(listed), names matching NO_OCR_FILENAME_PATTERNS, folders, other file types. A
+PDF that opens for everybody but is protected against changes is OCRed; the
+searchable PDF is no longer protected.
 
 The outcome of each document:
   OCRed     the searchable PDF is in its place
@@ -2563,6 +2578,33 @@ def t_markings_stay(t: T) -> None:
             "no longer a stamp of its own")
 
 
+def t_protected_is_read(t: T) -> None:
+    """The real case (2026-12-30): a museum's ticket, a manual and a map that
+    open for everybody, protected against changes by their publisher, were
+    skipped as "ENCRYPTED, decrypt it and run again". They are OCRed; one that
+    opens with its password only is left as it is, and named."""
+    tools = required_tools()
+
+    def protected(name: str, text: str, word: str) -> Path:
+        plain, to = t_mkpdf(t.dir / "plain.pdf", 1, "S", text=text), t.dir / name
+        _run([tools["qpdf"], "--encrypt", f"--user-password={word}", "--owner-password=publisher", "--bits=256", "--modify=none", "--", str(plain), str(to)])
+        return to
+    ticket, photo, letter = protected("ticket.pdf", "", ""), protected("photo.pdf", "", ""), protected("letter.pdf", "", "probe")
+    t.check(pdf_facts(tools, ticket).restricted and pdf_facts(tools, letter).locked, "the fixtures are protected, and locked")
+    before, sealed = ticket.read_bytes(), letter.read_bytes()
+    t.plan("ok " + str(t_mkpdf(t.dir / "r1.pdf", 1, "")), "ok " + str(t_mkpdf(t.dir / "r2.pdf", 1, "", text="")))
+    engine = Path(EXT.osascript)
+    engine.write_text(engine.read_text(encoding="utf-8").replace("src = arg or args[0]", "src = arg or args[0]\nshutil.copyfile(args[0], "
+                                                                  "os.path.join(d, 'given.pdf'))"), encoding="utf-8")
+    rc, out, errs = t.ocr(str(ticket), str(photo), str(letter))
+    t.check(rc == 0 and "1 OCRed, 1 with no text" in out and "1 skipped" in out, f"{out}{errs}")
+    t.check(not pdf_facts(tools, t.dir / "given.pdf").restricted, "DEVONthink gets a copy it may change")
+    t.check(text_chars(tools, ticket) > 0 and not pdf_facts(tools, ticket).restricted and (t.dir / "Trash" / "ticket.pdf").read_bytes() == before,
+            "the ticket has its text, the original is in the Trash as it was")
+    t.check(t.producer(photo) == PRODUCER_NOTEXT, f"one without a text is marked: {t.producer(photo)!r}")
+    t.check(letter.read_bytes() == sealed and f"LOCKED, open it with its password and run again: {letter}" in out, f"the locked one: {out}")
+
+
 def t_marked_without_text_is_read_again(t: T) -> None:
     """The real case: a scan an earlier OCR had marked as done and found
     nothing on was skipped as "no text" -- and its label was easy to read."""
@@ -3095,7 +3137,7 @@ def t_err_codes_unique(t: T) -> None:
 TESTS: Final[List[Callable[[T], None]]] = [
     t_verify_result, t_tag_in_place, t_qpdf_warnings_tagged, t_ocr_replaces_in_place, t_preserves_metadata, t_image_becomes_pdf, t_refused_rolls_back,
     t_no_text_keeps_original, t_second_reader_adds_what_was_missed, t_second_reader_only_for_thin_pages,
-    t_a_picture_keeps_its_pages, t_markings_stay, t_marked_without_text_is_read_again, t_second_reader_fails, t_text_layer_reads_back, t_what_a_code_says, t_macos_really_reads,
+    t_a_picture_keeps_its_pages, t_markings_stay, t_protected_is_read, t_marked_without_text_is_read_again, t_second_reader_fails, t_text_layer_reads_back, t_what_a_code_says, t_macos_really_reads,
     t_engine_error_is_one_document, t_engine_unreachable_stops_untouched,
     t_no_addon_refuses_untouched,
     t_timeout_retry_resolves, t_timeout_twice_stops, t_original_never_absent, t_skips, t_stdin_only_when_no_names,

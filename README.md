@@ -24,9 +24,11 @@ name beside it (never over an existing one).
 
 1. **Checks.** Skipped and left where they are: documents already OCRed (their
    PDF Producer contains `FineReader`; one without any text is read again until
-   macOS has seen it, too), encrypted PDFs (listed at the end),
+   macOS has seen it, too), PDFs that open with a password only (listed at the end),
    names matching `NO_OCR_FILENAME_PATTERNS`, folders, other file types, a file
-   named twice. `--force` OCRs already-OCRed documents again.
+   named twice. `--force` OCRs already-OCRed documents again. A PDF that opens
+   for everybody but is protected against changes by its publisher -- a ticket, a
+   manual -- is OCRed; the searchable PDF is no longer protected.
 2. **A copy goes to DEVONthink** -- never the original; markings drawn over a
    PDF's pages (lines, highlights, stamps, filled fields) are made part of the
    page in it, as the OCR drops or garbles them -- into a group of
