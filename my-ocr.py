@@ -42,11 +42,11 @@ import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Callable, Dict, Final, List, Literal, NoReturn, Optional, Sequence, Tuple, cast
+from typing import IO, Any, Callable, Dict, Final, List, Literal, NoReturn, Optional, Sequence, Tuple, cast
 
 SCRIPT_NAME: Final = "my-ocr"
-SCRIPT_VERSION: Final = "1.10"
-SCRIPT_COMMIT: Final = "1509b1566c"
+SCRIPT_VERSION: Final = "1.11"
+SCRIPT_COMMIT: Final = "efb65154d9"
 REPOSITORY: Final = "Tormen/my-ocr"      # whose tags --version may read as releases
 
 # The mark of a document that went through OCR. my-scan files a document only
@@ -1137,33 +1137,105 @@ def readable(texts: Sequence[str]) -> int:
     return sum(len(w) for x in texts for w in words_read(x))
 
 
-def text_hidden(tools: Dict[str, str], doc: Path, pages: Sequence[int], out: Path) -> bool:
-    """DOC as OUT, the text its PAGES have left out by whoever reads it, none of what is seen changed: their contents
-    stand in a span that says "read nothing here" (/ActualText, empty). A garbled text would else stand between the lines
-    read for it, word by word. False: qpdf could not."""
+def page_place(objs: Dict[str, Any], page: Dict[str, Any]) -> Tuple[float, ...]:
+    """The matrix from a picture of PAGE, one of OBJS (qpdf's JSON), its corners (0, 0) and (1, 1), to the page itself: its
+    CropBox, turned as its /Rotate says."""
+    def held(key: str) -> Any:
+        at = page
+        while key not in at and "/Parent" in at:          # a page has what the tree above it says
+            at = objs[f"obj:{at['/Parent']}"]["value"]
+        return json_value(objs, at.get(key))
+
+    def box(key: str) -> Optional[List[float]]:
+        x = held(key)
+        if not isinstance(x, list):
+            return None
+        n = [float(json_value(objs, v)) for v in cast("List[Any]", x)]
+        return [min(n[0], n[2]), min(n[1], n[3]), max(n[0], n[2]), max(n[1], n[3])]
+    media = box("/MediaBox") or [0.0, 0.0, 612.0, 792.0]
+    crop = box("/CropBox") or media
+    x0, y0, x1, y1 = max(crop[0], media[0]), max(crop[1], media[1]), min(crop[2], media[2]), min(crop[3], media[3])
+    if x1 <= x0 or y1 <= y0:
+        x0, y0, x1, y1 = media
+    wide, high = x1 - x0, y1 - y0
+    return {90: (0, high, -wide, 0, x1, y0), 180: (-wide, 0, 0, -high, x1, y1), 270: (0, -high, wide, 0, x0, y1)}.get(
+        int(held("/Rotate") or 0) % 360, (wide, 0, 0, high, x0, y0))
+
+
+def json_value(objs: Dict[str, Any], x: Any) -> Any:
+    """X of qpdf's JSON, a reference followed to what it names."""
+    while isinstance(x, str) and re.fullmatch(r"\d+ \d+ R", x):
+        x = objs[f"obj:{x}"].get("value")
+    return x
+
+
+def lay_words(tools: Dict[str, str], doc: Path, pages: Sequence[int], over: Path, instead: Sequence[int], out: Path) -> None:
+    """DOC as OUT: page k of OVER (words_pdf) on the k-th of its PAGES, unseen, beneath what the page draws -- which stays
+    byte for byte, as do its boxes and all else. (qpdf --overlay draws the page anew inside its TrimBox: a cover moved by a
+    third of a point, and what a print shop's page holds outside that box was cut off.) The text the pages INSTEAD have is left
+    out by whoever reads it: their contents stand in a span that says "read nothing here" (/ActualText, empty); a garbled text
+    would else stand between the lines read for it, word by word. Raises ValueError."""
     import base64
     import json
-    r = _run([tools["qpdf"], "--json=2", "--json-key=qpdf", "--json-key=pages", str(doc)], timeout=300)
-    if r.returncode not in _QPDF_OK:
-        return False
+
+    def told(p: Path, *more: str) -> Any:
+        r = _run([tools["qpdf"], "--json=2", "--json-key=qpdf", "--json-key=pages", *more, str(p)], timeout=300)
+        if r.returncode not in _QPDF_OK:
+            raise ValueError(f"qpdf could not read it (exit {r.returncode})")
+        return json.loads(r.stdout)
+
+    def stream(data: bytes) -> Dict[str, Any]:
+        return {"stream": {"data": base64.b64encode(data).decode(), "dict": {}}}
     try:
-        d = json.loads(r.stdout)
+        d, words = told(doc), told(over, "--json-stream-data=inline")
         header, objs = d["qpdf"]
-        first = int(header["maxobjectid"]) + 1
-        header["maxobjectid"] = first + 1
-        change: Dict[str, object] = {f"obj:{first + k} 0 R": {"stream": {"data": base64.b64encode(x).decode(), "dict": {}}}
-                  for k, x in enumerate((b"/Span <</ActualText ()>> BDC\n", b"\nEMC\n"))}
-        for name in {f"obj:{d['pages'][n - 1]['object']}" for n in pages}:
-            held = objs[name]["value"].get("/Contents", [])
-            while isinstance(held, str) and isinstance(objs[f"obj:{held}"].get("value"), (list, str)):
-                held = objs[f"obj:{held}"]["value"]            # the list of a page's streams, kept as an object of its own
-            objs[name]["value"]["/Contents"] = [f"{first} 0 R", *(held if isinstance(held, list) else [held]), f"{first + 1} 0 R"]
+        base = int(header["maxobjectid"])
+
+        def moved(x: Any) -> Any:                      # OVER's objects, numbered after DOC's
+            if isinstance(x, str):
+                return re.sub(r"^(\d+) 0 R$", lambda m: f"{int(m[1]) + base} 0 R", x)
+            if isinstance(x, dict):
+                return {k: moved(v) for k, v in cast("Dict[str, Any]", x).items()}
+            return [moved(v) for v in cast("List[Any]", x)] if isinstance(x, list) else x
+        theirs = words["qpdf"][1]
+        change: Dict[str, Any] = {f"obj:{int(k[4:-4]) + base} 0 R": moved(v) for k, v in theirs.items() if k != "trailer"}
+        last = base + int(words["qpdf"][0]["maxobjectid"])
+        change.update({f"obj:{last + 1} 0 R": stream(b"/Span <</ActualText ()>> BDC\n"), f"obj:{last + 2} 0 R": stream(b"\nEMC\n")})
+        begin, end, last = f"{last + 1} 0 R", f"{last + 2} 0 R", last + 2
+        for n, row in zip(pages, words["pages"]):
+            name = f"obj:{d['pages'][n - 1]['object']}"
+            page, sheet = objs[name]["value"], theirs[f"obj:{row['object']}"]["value"]
+            wide, high = sheet["/MediaBox"][2:]
+            form = moved(sheet["/Contents"])
+            change[f"obj:{form}"]["stream"]["dict"].update({"/Type": "/XObject", "/Subtype": "/Form", "/BBox": sheet["/MediaBox"],
+                                                            "/Resources": moved(sheet["/Resources"])})
+            at = page
+            while "/Resources" not in at and "/Parent" in at:
+                at = objs[f"obj:{at['/Parent']}"]["value"]
+            has: Dict[str, Any] = dict(json_value(objs, at.get("/Resources")) or {})
+            forms: Dict[str, Any] = dict(json_value(objs, has.get("/XObject")) or {})
+            key = "/MyOcrWords"
+            while key in forms:
+                key += "X"
+            page["/Resources"] = {**has, "/XObject": {**forms, key: form}}
+            a, b, c, e, x, y = page_place(objs, page)
+            last += 1
+            change[f"obj:{last} 0 R"] = stream(b"q %.8f %.8f %.8f %.8f %.4f %.4f cm %s Do Q\n" % (
+                a / wide, b / wide, c / high, e / high, x, y, key.encode()))
+            held = page.get("/Contents", [])
+            if isinstance(json_value(objs, held), list):       # the list of a page's streams, kept as an object of its own
+                held = json_value(objs, held)
+            own = cast("List[Any]", held) if isinstance(held, list) else [held]
+            page["/Contents"] = [f"{last} 0 R", *([begin, *own, end] if n in instead else own)]
             change[name] = objs[name]
-    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-        return False
-    js = out.with_suffix(".json")
-    js.write_text(json.dumps({"version": 2, "qpdf": [header, change]}), encoding="utf-8")
-    return _run([tools["qpdf"], str(doc), f"--update-from-json={js}", str(out)], timeout=300).returncode in _QPDF_OK
+        header["maxobjectid"] = last
+        js = out.with_suffix(".json")
+        js.write_text(json.dumps({"version": 2, "qpdf": [header, change]}), encoding="utf-8")
+    except (KeyError, IndexError, TypeError, AttributeError) as e:
+        raise ValueError(f"its pages are not understood ({type(e).__name__})") from e
+    rc = _run([tools["qpdf"], str(doc), f"--update-from-json={js}", str(out)], timeout=300).returncode
+    if rc not in _QPDF_OK:
+        raise ValueError(f"qpdf could not add its text (exit {rc})")
 
 
 def second_reader(tools: Dict[str, str], doc: Path, wd: Path, only_garbled: Optional[bool] = None) -> Second:
@@ -1216,14 +1288,9 @@ def second_reader(tools: Dict[str, str], doc: Path, wd: Path, only_garbled: Opti
                 layer.append(((int(wide), int(high)), words))
         if not pages:
             return Second(again=bool(odd))
-        over, bare, made = wd / "words.pdf", wd / "bare.pdf", wd / "read.pdf"
-        if instead and not text_hidden(tools, doc, instead, bare):
-            raise ValueError("qpdf could not take its garbled text out")
+        over, made = wd / "words.pdf", wd / "read.pdf"
         over.write_bytes(words_pdf(layer))
-        rc = _run([tools["qpdf"], str(bare if instead else doc), "--overlay", str(over), f"--to={','.join(map(str, pages))}", "--from=1-z", "--",
-                   str(made)], timeout=300).returncode
-        if rc not in _QPDF_OK:
-            raise ValueError(f"qpdf could not add its text (exit {rc})")
+        lay_words(tools, doc, pages, over, instead, made)
         v = verify_result(tools, made, len(have))
         if not v.usable or text_chars(tools, made) <= sum(have) and readable(page_texts(tools, made)) <= readable(texts):
             raise ValueError(f"the document with its text is not usable: {v.why or 'the text cannot be read back'}")
@@ -2874,6 +2941,50 @@ def t_second_reader_fails(t: T) -> None:
     t.check("1 failed" in out and "no such luck" in out and t.producer(b) == "S", f"b is untouched, with the reason: {out}")
 
 
+def t_words_change_nothing_seen(t: T) -> None:
+    """Words laid over a page leave every pixel where it was, and stand where they were read -- the real case, 2026-12-30: a
+    manual's cover, its CropBox 0.3 points narrower than its paper, came back moved; a page with print marks outside its
+    TrimBox lost them. Turned pages, a box off the corner, values said by the page tree, contents that end mid-drawing."""
+    tools = required_tools()
+    words = [Words("Turbine", (.7, .8, .9, .8, .7, .84))]
+    (t.dir / "over.pdf").write_bytes(words_pdf([((1500, 1000), words)]))
+    t_mkpdf(t.dir / "ink.pdf", 1, "S", text="x" * 9)
+    ink_pdf = (t.dir / "ink.pdf").read_bytes()
+    (t.dir / "ink.pdf").write_bytes(ink_pdf.replace(b"BT /F1 24 Tf 40 100 Td (xxxxxxxxx) Tj ET", b"1 0 0 rg 210 160 60 20 re f".ljust(40)))
+    draw = "2 0 0 2 7 3 cm 0.2 0.5 0.9 rg 45 30 45 30 re f BT /F1 9 Tf 20 60 Td (Junk 4711) Tj ET 0 g 0 0 3 3 re f 140 95 9 4 re f"
+    for turn in (0, 90, 180, 270):
+        for boxes in ("", " /CropBox [10 20 290.28 190] /TrimBox [40 40 200 150]"):
+            doc, out = t.dir / "doc.pdf", t.dir / "out.pdf"
+            objs = ["<< /Type /Catalog /Pages 2 0 R >>", f"<< /Type /Pages /Kids [3 0 R] /Count 1 /Rotate {turn} /Resources 5 0 R /MediaBox 6 0 R >>",
+                    f"<< /Type /Page /Parent 2 0 R /Contents 7 0 R{boxes} >>", f"<< /Length {len(draw)} >>\nstream\n{draw}\nendstream",
+                    "<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /XObject << /MyOcrWords 8 0 R >> >>", "[0 0 300 200]", "[4 0 R]",
+                    "<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Length 0 >>\nstream\n\nendstream"]
+            body, at = "%PDF-1.5\n", [0]
+            for n, x in enumerate(objs, 1):
+                at.append(len(body))
+                body += f"{n} 0 obj\n{x}\nendobj\n"
+            table = "".join(f"{x:010d} 00000 n \n" for x in at[1:])
+            doc.write_text(body + f"xref\n0 9\n0000000000 65535 f \n{table}trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n{len(body)}\n%%EOF\n", encoding="latin-1")
+            for instead in ([], [1]):
+                what = f"turned {turn}{boxes and ', boxes'}{' instead of its text' if instead else ''}"
+                lay_words(tools, doc, [1], t.dir / "over.pdf", instead, out)
+                for box in ([], ["-cropbox"]):
+                    seen = [subprocess.run([tools["pdftoppm"], "-r", "100", *box, str(p)], capture_output=True).stdout for p in (doc, out)]
+                    t.check(seen[0] == seen[1] and len(set(seen[0][20:])) > 2, f"{what}: looks as it did")
+                text = " ".join(page_texts(tools, out)[0].split())
+                t.check(("Junk 4711" in text) != bool(instead) and text.count("Turbine") == 1, f"{what}: {text}")
+                t.check(qpdf_check(tools, out) == 0, f"{what}: qpdf calls it clean")
+            # where they stand: a box in their place, one that is seen
+            lay_words(tools, doc, [1], t.dir / "ink.pdf", [], out)
+            size, page = b"", [b"", b""]
+            for k, p in enumerate((doc, out)):
+                _, size, _, page[k] = subprocess.run([tools["pdftoppm"], "-r", "100", "-cropbox", str(p)], capture_output=True).stdout.split(b"\n", 3)
+            wide, high = map(int, size.split())
+            ink = [(n // 3 % wide / wide, n // 3 // wide / high) for n in range(0, len(page[0]), 3) if page[0][n:n + 3] != page[1][n:n + 3]]
+            edges = [f(x[k] for x in ink) for k in (0, 1) for f in (min, max)] if ink else [0.0]
+            t.check(len(edges) == 4 and all(abs(x - y) < .015 for x, y in zip(edges, (.7, .9, .1, .2))), f"turned {turn}{boxes and ', boxes'}: their place: {edges}")
+
+
 def t_text_layer_reads_back(t: T) -> None:
     """As they stood on real scans: a slip lying askew came back as single
     letters, a long line in a narrow box as "MÜL ER"; and a page upside down."""
@@ -3458,7 +3569,7 @@ def test_title(test: Callable[[T], None]) -> str:
 TESTS: Final[List[Callable[[T], None]]] = [
     t_verify_result, t_tag_in_place, t_qpdf_warnings_tagged, t_ocr_replaces_in_place, t_preserves_metadata, t_image_becomes_pdf, t_refused_rolls_back,
     t_no_text_keeps_original, t_second_reader_adds_what_was_missed, t_second_reader_only_for_thin_pages,
-    t_a_picture_keeps_its_pages, t_markings_stay, t_protected_is_read, t_marked_without_text_is_read_again, t_garbled, t_garbled_is_read_again, t_garbled_keeps_the_better, t_garbled_after_the_ocr, t_second_reader_fails, t_text_layer_reads_back, t_what_a_code_says, t_macos_really_reads,
+    t_a_picture_keeps_its_pages, t_markings_stay, t_protected_is_read, t_marked_without_text_is_read_again, t_garbled, t_garbled_is_read_again, t_garbled_keeps_the_better, t_garbled_after_the_ocr, t_second_reader_fails, t_words_change_nothing_seen, t_text_layer_reads_back, t_what_a_code_says, t_macos_really_reads,
     t_engine_error_is_one_document, t_engine_unreachable_stops_untouched,
     t_no_addon_refuses_untouched,
     t_timeout_retry_resolves, t_timeout_twice_stops, t_original_never_absent, t_skips, t_stdin_only_when_no_names,
