@@ -2182,7 +2182,10 @@ stem = os.path.splitext(os.path.basename(args[0]))[0]
 dst = os.path.join(args[1], stem + ".pdf")
 shutil.copyfile(src, dst)
 for left in (stem + ".pdf", stem + ".pdf 00-08-01-147.pdf"):      # as DEVONthink leaves them
-    shutil.copyfile(src, os.path.join(d, "Trash", left))
+    try:
+        shutil.copyfile(src, os.path.join(d, "Trash", left))
+    except OSError:
+        pass
 print("OK\t" + dst + "\tUUID-1\tdeleted")
 '''
 
@@ -2755,11 +2758,11 @@ def t_original_never_absent(t: T) -> None:
     (t.dir / "Trash").chmod(0o500)
     try:
         t.plan("ok " + str(t_mkpdf(t.dir / "res.pdf", 1, "")))
-        rc, out, _ = t.ocr(str(doc))
+        rc, out, errs = t.ocr(str(doc))
     finally:
         (t.dir / "Trash").chmod(0o700)
     t.check(rc == 0 and doc.read_bytes() == before and "FAILED" in out and "nothing replaced" in out,
-            f"untouched, and said: {out}")
+            f"untouched, and said: rc {rc} {out}{errs}")
     t.check(sorted(x.name for x in t.dir.iterdir() if x.name.startswith(".")) == [], "no temp file left beside it")
 
 
