@@ -1913,7 +1913,8 @@ OPTIONS
   --create-config [<FILE>]  the default config, to stdout or into a new FILE
   --test-mail               send one alert the way a STUCK alert goes, and exit
   --run-tests [<FILTER>]    the built-in tests (TAP) -- all, or those whose
-                            name holds FILTER
+                            name holds FILTER; --list prints "<title> TAB <fn>"
+                            per test; --titles <FILE> runs FILE's titles
   --version                 the exact build
   -h, --help                this
 
@@ -2039,7 +2040,7 @@ def setup_output(s: Settings, c: Cli, argv: Sequence[str]) -> None:
 def run(argv: Sequence[str]) -> int:
     first, _, value = (argv[0] if argv else "").partition("=")
     if first == "--run-tests":
-        return run_tests(argv[1] if len(argv) > 1 else "")
+        return run_tests(argv[1:])
     if first == "--version":
         OUT.result(version_line())
         return 0
@@ -3078,7 +3079,8 @@ def t_help_claims(t: T) -> None:
     """Every option the help names is one the parser takes."""
     for opt in re.findall(r"^\s+(-\w), (--[\w-]+)|^\s+(--[\w-]+)", HELP, re.MULTILINE):
         for o in opt:
-            if o and o not in ("--run-tests", "--version", "--create-config", "--test-mail", "--help", "-h"):
+            if o and o not in ("--run-tests", "--list", "--titles", "--version", "--create-config",
+                               "--test-mail", "--help", "-h"):
                 try:
                     parse_cli([o, "x"] if o not in ("-f", "--file", "--move-failed-to", "--config") else [o, str(t.dir)])
                 except OcrError as e:
@@ -3131,10 +3133,86 @@ def t_sweep_reads_children_once(t: T) -> None:
 
 def t_err_codes_unique(t: T) -> None:
     src = Path(os.path.realpath(__file__)).read_text(encoding="utf-8")
-    codes = re.findall(r'(?:err|StopRun)\("(\d{5})"', src) + re.findall(r'ERROR (\d{5}) \[', src)
+    codes = [a or b for a, b in re.findall(r'(?:err|StopRun)\("(\d{5})"|ERROR (\d{5}) \[', src)]
     dup = sorted({c for c in codes if codes.count(c) > 1})
     t.check(dup == [], f"each code names ONE line: {dup}")
     t.check(codes == sorted(codes), "numbered in file order")
+
+
+def t_suite_guard(t: T) -> None:
+    src = Path(os.path.realpath(__file__)).read_text(encoding="utf-8")
+    defs = [n for n in re.findall(r"^def (t_[a-z0-9_]+)\(", src, flags=re.MULTILINE)
+            if n not in ("t_mkpdf", "t_mkpng")]
+    listed = [f.__name__ for f in TESTS]
+    titles = [test_title(f) for f in TESTS]
+    dup_defs = sorted({d for d in defs if defs.count(d) > 1})
+    dup_listed = sorted({x for x in listed if listed.count(x) > 1})
+    dup_titles = sorted({x for x in titles if titles.count(x) > 1})
+    t.check(dup_defs == [], f"no test function defined twice: {dup_defs}")
+    t.check(set(defs) == set(listed) and dup_listed == [],
+            f"every test function in TESTS once: diff={sorted(set(defs) ^ set(listed))} dup={dup_listed}")
+    t.check(dup_titles == [], f"every test title unique: {dup_titles}")
+
+
+def t_run_tests_titles(t: T) -> None:
+    """The two calls my-rollout's commit gate runs my-ocr by (run_tests): `--run-tests --list` prints
+    each test's title (test_title) and function, in TESTS' order; `--run-tests --titles FILE` runs
+    EXACTLY FILE's titles -- t_version, never t_version_counts_from_the_release; a static title by
+    its whole title -- ends with the self-test counts line, and fails when FILE names an unknown title."""
+    rc, out, _ = t.run(["--run-tests", "--list"])
+    lines = out.splitlines()
+    t.check(rc == 0 and lines == [f"{test_title(f)}\t{f.__name__}" for f in TESTS]
+            and "the suite: t_err_codes_unique\tt_err_codes_unique" in lines
+            and len({x.split("\t")[0] for x in lines}) == len(TESTS),
+            f"--list: a unique title and its function per test, in TESTS' order: rc {rc} {out[:300]!r}")
+    rc, _, errs = t.run(["--run-tests", "--list", "extra"])
+    t.check(rc == 1 and "ERROR 00037" in errs, f"--list with extra arg fails: rc {rc} {errs!r}")
+    rc, _, errs = t.run(["--run-tests", "--titles"])
+    t.check(rc == 1 and "ERROR 00038" in errs, f"--titles without FILE fails: rc {rc} {errs!r}")
+    rc, _, errs = t.run(["--run-tests", "--titles", str(t.dir / "no-such-file")])
+    t.check(rc == 1 and "ERROR 00039" in errs, f"--titles with missing FILE fails: rc {rc} {errs!r}")
+    rc, _, errs = t.run(["--run-tests", "a", "b"])
+    t.check(rc == 1 and "ERROR 00040" in errs, f"--run-tests with two args fails: rc {rc} {errs!r}")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MY_OCR_")}
+
+    def sub(*args: str) -> Tuple[int, List[str], str]:
+        r = subprocess.run([sys.executable, os.path.realpath(__file__), "--run-tests", *args],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=120)
+        return r.returncode, [x for x in r.stdout.splitlines() if not x.startswith("#")], r.stderr
+
+    def titles(text: str) -> Tuple[int, List[str], str]:
+        p = t.dir / "titles"
+        p.write_text(text, encoding="utf-8")
+        return sub("--titles", str(p))
+
+    rc, got, errs = titles("t_version\nthe suite: t_err_codes_unique\nt_no_such_test\nt_version\n")
+    t.check(rc == 1 and got == [
+        "1..2",
+        "ok 1 - t_version",
+        "ok 2 - the suite: t_err_codes_unique",
+        " >>> self-test: 2 passed, 0 failed",
+        " >>> --titles: 1 title(s) name no test of the run list -- 't_no_such_test'",
+    ], f"--titles: exact two titles, summary, unknown said and failing: rc {rc} {got} {errs[-300:]}")
+    rc, got, errs = titles("")
+    t.check(rc == 0 and got == ["1..0", " >>> self-test: 0 passed, 0 failed"],
+            f"--titles of an empty FILE: no test, rc 0: rc {rc} {got} {errs[-300:]}")
+    rc, got, errs = sub("t_err_codes_unique")
+    t.check(rc == 0 and got == ["1..1", "ok 1 - the suite: t_err_codes_unique", " >>> self-test: 1 passed, 0 failed"],
+            f"FILTER finds a static test by function name and prints self-test summary: rc {rc} {got} {errs[-300:]}")
+
+
+# The tests that read the source only, in seconds: their titles start "the suite: ", and my-rollout's
+# commit gate runs every such title whatever the change (its README, "A tool adopts the commit gate")
+SUITE_TESTS: Final = (
+    t_suite_guard, t_help_claims, t_python39_grammar, t_applescript_words,
+    t_waits_for_inbox, t_sweep_reads_children_once, t_err_codes_unique,
+)
+
+
+def test_title(test: Callable[[T], None]) -> str:
+    """TEST's title in the run list and on its TAP line: its function's name -- after "the suite: " for one of
+    SUITE_TESTS -- so a FILTER naming the function still finds it."""
+    return ("the suite: " if test in SUITE_TESTS else "") + test.__name__
 
 
 TESTS: Final[List[Callable[[T], None]]] = [
@@ -3147,7 +3225,7 @@ TESTS: Final[List[Callable[[T], None]]] = [
     t_mutex, t_status, t_reset_two_phase, t_config_read_never_run, t_create_config,
     t_site_conf_gives_the_bases_and_the_search, t_output_layers, t_ctrl_c,
     t_bug_trace, t_test_mail, t_notify_cmd_is_the_configs, t_version, t_version_counts_from_the_release, t_help_claims, t_python39_grammar, t_applescript_words, t_waits_for_inbox, t_sweep_reads_children_once,
-    t_err_codes_unique,
+    t_err_codes_unique, t_suite_guard, t_run_tests_titles,
 ]
 
 
@@ -3159,14 +3237,41 @@ def use_test_seams(folder: str) -> None:
     EXT.site_conf = d / "site.conf"     # absent unless a test writes it
 
 
-def run_tests(name_filter: str) -> int:
+def run_tests(args: Sequence[str]) -> int:
+    """`--run-tests [FILTER]`: the tests whose title holds FILTER, all without it. `--run-tests --list`:
+    the run list, "<title> TAB <its function>" a line, in its order -- nothing runs. `--run-tests --titles FILE`:
+    exactly the tests whose titles FILE lists, a title a line, in FILE's order; a title no test has is said,
+    and fails the run. --list and --titles are what my-rollout's commit gate runs a tool by."""
     defined = {n for n in globals() if re.fullmatch(r"t_[a-z0-9_]+", n) and n not in ("t_mkpdf", "t_mkpng")}
     listed = {f.__name__ for f in TESTS}
     if defined != listed:
         print(f"Bail out! test functions and TESTS differ: {sorted(defined ^ listed)}")
         return 1
-    chosen = [f for f in TESTS if name_filter in f.__name__]
+    unknown: List[str] = []
+    if bool(args) and args[0] == "--list":
+        if len(args) > 1:
+            err("00037", f"--run-tests --list takes no argument, got {len(args) - 1}")
+        sys.stdout.write("".join(f"{test_title(f)}\t{f.__name__}\n" for f in TESTS))
+        return 0
+    if bool(args) and args[0] == "--titles":
+        if len(args) != 2:
+            err("00038", f"--run-tests --titles takes one FILE of test titles, got {len(args) - 1}")
+        try:
+            with open(args[1], encoding="utf-8", errors="replace") as fh:
+                want = [ln.rstrip("\n") for ln in fh if ln.strip()]
+        except OSError as e:
+            err("00039", f"--run-tests --titles: {args[1]} cannot be read ({e.strerror}) -- name a file of test "
+                         f"titles, one a line")
+        by_title = {test_title(f): f for f in TESTS}
+        unknown = [x for x in want if x not in by_title]
+        chosen = [by_title[x] for x in dict.fromkeys(want) if x in by_title]
+    else:
+        if len(args) > 1:
+            err("00040", f"--run-tests takes at most one FILTER, got {len(args)}")
+        name_filter = args[0] if args else ""
+        chosen = [f for f in TESTS if name_filter in test_title(f)]
     print(f"1..{len(chosen)}", flush=True)
+    os.environ.pop("MY_OCR_CONFIG", None)
     saved = dataclasses.replace(EXT)
     bad, home, path = 0, Path.cwd(), os.environ.get("PATH", os.defpath)
     for k, test in enumerate(chosen, 1):
@@ -3188,11 +3293,15 @@ def run_tests(name_filter: str) -> int:
                 OUT.__init__()
                 for f in dataclasses.fields(EXT):
                     setattr(EXT, f.name, getattr(saved, f.name))
-        print(f"{'not ok' if t.bad else 'ok'} {k} - {test.__name__}", flush=True)
+        print(f"{'not ok' if t.bad else 'ok'} {k} - {test_title(test)}", flush=True)
         for b in t.bad:
             print(f"#   {b}")
         bad += bool(t.bad)
-    return 1 if bad else 0
+    print(f" >>> self-test: {len(chosen) - bad} passed, {bad} failed", flush=True)
+    if unknown:      # a gate never passes on a test it did not run
+        print(f" >>> --titles: {len(unknown)} title(s) name no test of the run list -- "
+              f"{'; '.join(repr(x) for x in unknown[:3])}", flush=True)
+    return 1 if bad or unknown else 0
 
 
 if __name__ == "__main__":

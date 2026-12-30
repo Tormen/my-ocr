@@ -108,6 +108,7 @@ my-ocr status               is an OCR running, on which document; DEVONthink and
 my-ocr reset [go]           clear what a killed run left: a mutex whose owner is gone, its work folder
 my-ocr --version            the version, +N commits of my-ocr past its release commit, a build id
 my-ocr --run-tests [FILTER] the built-in tests (TAP); DEVONthink is a stub, nothing is OCRed
+                            (--list and --titles FILE for my-rollout's commit gate)
 my-ocr --test-mail          one alert (notification + mail) the way a STUCK alert goes
 ```
 
