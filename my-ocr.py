@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import IO, Any, Callable, Dict, Final, List, Literal, NoReturn, Optional, Sequence, Tuple, cast
 
 SCRIPT_NAME: Final = "my-ocr"
-SCRIPT_VERSION: Final = "1.11"
+SCRIPT_VERSION: Final = "1.12"
 SCRIPT_COMMIT: Final = "efb65154d9"
 REPOSITORY: Final = "Tormen/my-ocr"      # whose tags --version may read as releases
 
@@ -875,6 +875,18 @@ def lines_missing(lines: Sequence[Words], text: str) -> List[Words]:
     return out
 
 
+def numbers_missing(old: str, new: str) -> List[str]:
+    """The numbers of OLD, a garbled page's own text, that NEW, macOS's for it, has not -- a serial, a part's number: five
+    digits or more, however they are spaced or dashed in NEW. A page whose letters are scrambled has none to tell: its
+    digits are glyphs' numbers. Nor is one digit four times on end a number (a hatched wall is "1111111")."""
+    if garbled(old, False):
+        return []
+    have = re.sub(r"[\s./-]", "", new).lower()
+    found = [w.strip("./-") for w in re.findall(r"(?<![^\W_])[A-Za-z0-9][A-Za-z0-9./-]*(?![^\W_])", old)]
+    return [w for w in dict.fromkeys(found) if sum(ch.isdigit() for ch in w) >= 5 and not re.search(r"(.)\1\1\1", w)
+            and re.sub(r"[./-]", "", w).lower() not in have]
+
+
 # One argument per picture; one JSON object per picture comes back:
 #   lines  [text, 6 numbers]            the page turned the way most of it reads
 #   codes  [text or null, base64 of a QR code's raw bytes, its version, 6 numbers]
@@ -1254,7 +1266,7 @@ def second_reader(tools: Dict[str, str], doc: Path, wd: Path, only_garbled: Opti
     layer: List[Tuple[Tuple[int, int], Sequence[Words]]] = []
     pages: List[int] = []
     instead: List[int] = []             # the garbled ones whose text macOS's takes the place of
-    lines = codes = 0
+    lines = codes = numbers = 0
     try:
         for k in range(0, len(look), READER_BATCH):
             pictures: List[Path] = []
@@ -1271,8 +1283,10 @@ def second_reader(tools: Dict[str, str], doc: Path, wd: Path, only_garbled: Opti
                 # what the page has stays; macOS's lines are added where it read clearly more. A garbled text
                 # goes once macOS read more, else the lines it lacks are added
                 known, seen = readable([texts[n - 1]]), readable([w.text for w in page.lines])
+                kept: List[str] = []
                 if n in odd and seen > known:
                     instead.append(n)
+                    kept = numbers_missing(texts[n - 1], "\n".join(w.text for w in [*page.lines, *page.codes]))
                     new: Sequence[Words] = page.lines
                 elif n in odd:
                     new = lines_missing(page.lines, texts[n - 1])
@@ -1280,10 +1294,13 @@ def second_reader(tools: Dict[str, str], doc: Path, wd: Path, only_garbled: Opti
                     new = page.lines if not known or seen > READS_MORE * known else ()
                 words = [w for w in new if sum(ch.isalnum() for ch in w.text) >= 2]
                 words += [row for c in page.codes for row in in_rows(c)]
+                if kept:                 # at the page's foot: where they stood, their old text says nowhere
+                    words += in_rows(Words("  ".join(kept), (.05, .01, .95, .01, .05, min(.5, .02 + .015 * (sum(map(len, kept)) // 50)))))
                 if sum(ch.isalnum() for w in words for ch in w.text) < 3:
                     continue
                 lines += len(new)
                 codes += len(page.codes)
+                numbers += len(kept)
                 pages.append(n)
                 layer.append(((int(wide), int(high)), words))
         if not pages:
@@ -1298,7 +1315,8 @@ def second_reader(tools: Dict[str, str], doc: Path, wd: Path, only_garbled: Opti
         return Second(said=f"macOS could not read it again: {e}", failed=True)
     found = " and ".join(f"{n} {what}{'' if n == 1 else 's'}" for n, what in ((lines, "line"), (codes, "code")) if n)
     return Second(made, f"macOS read {found} {'the OCR had missed' if only_garbled is not False else 'its text had not'}, on page{'' if len(pages) == 1 else 's'} "
-                       f"{', '.join(map(str, pages[:10]))}{', ...' if len(pages) > 10 else ''}", again=bool(odd))
+                       f"{', '.join(map(str, pages[:10]))}{', ...' if len(pages) > 10 else ''}"
+                       + (f"; {numbers} number{'' if numbers == 1 else 's'} only the old text had: kept" if numbers else ""), again=bool(odd))
 
 
 # --- 3. DEVONthink's settings ------------------------------------------------
@@ -2090,7 +2108,8 @@ searchable PDF is no longer protected.
 
 The outcome of each document:
   OCRed     the searchable PDF is in its place
-  read again  the text macOS read on its garbled pages is in it
+  read again  the text macOS read on its garbled pages is in it, with each
+            number (a serial, a part's) that only the old text had
   no text   neither reader finds any (a photograph, a blank page): a PDF
             original is KEPT and marked as done, so no later run OCRs it again
   REFUSED   the result failed the check -- the original was NOT replaced
@@ -2889,6 +2908,29 @@ def t_garbled_is_read_again(t: T) -> None:
         t.check("1 already OCRed" in out, f"{name}: once: {out}")
 
 
+def t_garbled_keeps_the_numbers(t: T) -> None:
+    """The real cases (2026-12-30, "manuals and serial numbers must be found"): a box and a drawing of parts, both garbled,
+    whose OCR had read the label's X00201EBV9 and the part's 608438692 right, where macOS missed them: they went with the
+    old text. They stay; what macOS has too, spaced or not, stands once, and a hatched wall's 1111111 is none."""
+    import json
+    tools = required_tools()
+    junk = "8 1 O Z 0J Xi WJ X LU t O N O b un o g 0 U\n" * 4
+    doc = t.dir / "box.pdf"
+    stored = f"{junk}X00201EBV9\n2 608438692 L8 1111111\n{junk}1600A002WA-77 K\n"
+    doc.write_bytes(words_pdf([((3000, 2000), [Words(x, (.05, .9 - k * .05, .95, .9 - k * .05, .05, .93 - k * .05)) for k, x in enumerate(stored.splitlines())])]))
+    tag_producer(tools, doc, PRODUCER_OCRED)
+    t.check(garbled(page_texts(tools, doc)[0], True), f"the fixture is garbled: {page_texts(tools, doc)}")
+    lines = [["Anker Charger GanPrime Compatible with Apple and Samsung Devices", *_FLAT], ["1 600 A00 2WA 77 Zubehoer", .1, .3, .6, .3, .1, .35]]
+    (t.dir / "reader.plan").write_text(json.dumps([{"lines": lines, "codes": []}]), encoding="utf-8")
+    rc, out, errs = t.ocr(str(doc))
+    words = page_texts(tools, doc)[0].split()
+    t.check(rc == 0 and "1 read again" in out and "macOS read 2 lines" in out and "; 2 numbers only the old text had: kept" in out, f"said: {out}{errs}")
+    t.check(words.count("X00201EBV9") == 1 and words.count("608438692") == 1 and "Charger" in words, f"both numbers stand beside the new words: {words}")
+    t.check(not {"1111111", "1600A002WA-77", "WJ"} & set(words), f"nothing else of the old text: {words}")
+    scrambled = "".join(chr(0xE000 + ord(c)) for c in "Montageanleitung fuer den Backofen") + " 5512345 0RQWDJH"
+    t.check(numbers_missing(scrambled, "Montageanleitung") == [], "scrambled letters: their digits are no numbers")
+
+
 def t_garbled_keeps_the_better(t: T) -> None:
     """Where macOS reads less than a garbled page has, that stays and only what it lacks is added; where it reads nothing,
     or fails, nothing is lost -- a failure moves no document and leaves no mark."""
@@ -3569,7 +3611,7 @@ def test_title(test: Callable[[T], None]) -> str:
 TESTS: Final[List[Callable[[T], None]]] = [
     t_verify_result, t_tag_in_place, t_qpdf_warnings_tagged, t_ocr_replaces_in_place, t_preserves_metadata, t_image_becomes_pdf, t_refused_rolls_back,
     t_no_text_keeps_original, t_second_reader_adds_what_was_missed, t_second_reader_only_for_thin_pages,
-    t_a_picture_keeps_its_pages, t_markings_stay, t_protected_is_read, t_marked_without_text_is_read_again, t_garbled, t_garbled_is_read_again, t_garbled_keeps_the_better, t_garbled_after_the_ocr, t_second_reader_fails, t_words_change_nothing_seen, t_text_layer_reads_back, t_what_a_code_says, t_macos_really_reads,
+    t_a_picture_keeps_its_pages, t_markings_stay, t_protected_is_read, t_marked_without_text_is_read_again, t_garbled, t_garbled_is_read_again, t_garbled_keeps_the_numbers, t_garbled_keeps_the_better, t_garbled_after_the_ocr, t_second_reader_fails, t_words_change_nothing_seen, t_text_layer_reads_back, t_what_a_code_says, t_macos_really_reads,
     t_engine_error_is_one_document, t_engine_unreachable_stops_untouched,
     t_no_addon_refuses_untouched,
     t_timeout_retry_resolves, t_timeout_twice_stops, t_original_never_absent, t_skips, t_stdin_only_when_no_names,

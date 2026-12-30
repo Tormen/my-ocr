@@ -86,7 +86,7 @@ Every document ends in exactly one of five outcomes, each reported:
 | outcome | what it means | where the document is |
 |---|---|---|
 | OCRed | the searchable PDF is in place | where it was |
-| read again | it had text, garbled on some pages: what macOS read there is in it | where it was |
+| read again | it had text, garbled on some pages: what macOS read there is in it, and each number of five digits or more (a serial, a part's) that only the old text had | where it was |
 | no text | neither reader finds any -- a photograph, a blank page | a PDF original is **kept** and marked `FineReader (my-ocr: no text found by DEVONthink/ABBYY nor macOS -- original kept)`, so no later run OCRs it again; for a picture, the OCR's PDF |
 | REFUSED | the result failed the check -- the original was NOT replaced; you get a notification | `--move-failed-to` / `MOVE_FAILED_TO`, else where it was; the result is in the Trash, named `<name>.my-ocr-result.pdf` |
 | FAILED | DEVONthink could not OCR it; or it found no text and macOS could not read the pages again | the same; one that has its text, macOS failing on its garbled pages, stays where it was |
