@@ -2,14 +2,15 @@
 """my-ocr -- make scanned documents searchable, with DEVONthink's OCR.
 
 A PDF or picture goes in; a searchable PDF takes its place, the original goes
-to the Trash. `my-ocr --help` says how to drive it.
+to the Trash. `my-ocr clip` is apart from that: it turns screenshots in the
+clipboard into text, with macOS' reader. `my-ocr --help` says how to drive both.
 
 One file, in this order:
   1. output, errors, config
   2. the PDF tools: facts, the result check, the Producer tag
   3. DEVONthink; the second reader (macOS)
   4. one document, one run, the mutex, alerts
-  5. status, reset, the admin flags, main
+  5. clip, status, reset, the admin flags, main
   6. --run-tests
 
 Runs on any python3 from 3.9 on, standard library only: my-scan starts it from
@@ -94,6 +95,8 @@ class Outside:
     # no longer answers at all.
     osa_grace: int = 30
     trash_dir: Path = Path.home() / ".Trash"
+    clipboard: str = ""                   # the pasteboard `clip` watches, by name; "" = the clipboard
+    player: str = "/usr/bin/afplay"
     # the site's values for every tool (read_site); none = the neutral ones
     site_conf: Path = Path("/LINKS/default/site.conf")
 
@@ -1952,6 +1955,463 @@ def cmd_ocr(s: Settings, c: Cli) -> int:
     return 0
 
 
+# --- 5. clip: text from screenshots --------------------------------------------
+
+# The helper: ONE osascript for the whole watch, as an osascript may answer at
+# once and still take a minute to end. It alone touches the clipboard and
+# Vision, and speaks in JSON lines:
+#   -> {"ready": true}                      once
+#   -> {"lines": [[text, x, y, w, h], ..]}  a screenshot: its lines, 0..1 from the bottom left
+#      {"failed": reason}                   .. that macOS could not read
+#   <- {"text": text or null}               what to put in its place; null: leave it
+#   -> {"written": true or false}           false: something newer was in the clipboard
+# An entry that holds text or a file as well is passed over by its TYPES: its
+# content is never asked for. No language correction: it turned "foundation"
+# into "fondation", and a text that is no words has nothing to correct.
+_JS_CLIP: Final = r'''// my-ocr:clip
+ObjC.import('AppKit'); ObjC.import('Vision'); ObjC.import('Foundation')
+ObjC.bindFunction('getppid', ['int', []])
+function run(argv) {
+  const board = argv[0] ? $.NSPasteboard.pasteboardWithName(argv[0]) : $.NSPasteboard.generalPasteboard
+  const out = $.NSFileHandle.fileHandleWithStandardOutput, inp = $.NSFileHandle.fileHandleWithStandardInput
+  const parent = $.getppid()
+  const say = o => out.writeData($(JSON.stringify(o) + '\n').dataUsingEncoding(4))
+  let arrived = ''
+  function answer() {
+    for (;;) {
+      const end = arrived.indexOf('\n')
+      if (end >= 0) {
+        const one = JSON.parse(arrived.slice(0, end))
+        arrived = arrived.slice(end + 1)
+        return one
+      }
+      const data = inp.availableData
+      if (Number(data.length) === 0) return null
+      arrived += ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, 4))
+    }
+  }
+  function look(type) {
+    const h = $.VNImageRequestHandler.alloc.initWithDataOptions(board.dataForType(type), $())
+    const t = $.VNRecognizeTextRequest.alloc.init, e = Ref(), lines = []
+    t.recognitionLevel = 0
+    t.usesLanguageCorrection = false
+    if (!h.performRequestsError($([t]), e)) return {failed: ObjC.unwrap(e[0].localizedDescription)}
+    for (let i = 0; i < t.results.count; i++) {
+      const o = t.results.objectAtIndex(i), b = o.boundingBox
+      lines.push([ObjC.unwrap(o.topCandidates(1).objectAtIndex(0).string), b.origin.x, b.origin.y, b.size.width, b.size.height])
+    }
+    return {lines}
+  }
+  let seen = Number(board.changeCount)
+  say({ready: true})
+  while ($.getppid() === parent) {
+    const now = Number(board.changeCount)
+    if (now === seen) { $.NSThread.sleepForTimeInterval(0.2); continue }
+    seen = now
+    const types = ObjC.deepUnwrap(board.types) || []
+    const picture = ['public.png', 'public.tiff', 'public.jpeg'].find(t => types.includes(t))
+    if (!picture || types.some(t => /text|string|html|rtf|url|filenames/i.test(t))) continue
+    let told
+    try { told = look(picture) } catch (e) { told = {failed: String(e)} }
+    say(told)
+    const reply = answer()
+    if (reply === null) return
+    if (reply.text === null) continue
+    const mine = Number(board.changeCount) === seen
+    if (mine) {
+      board.clearContents
+      board.setStringForType($(reply.text), 'public.utf8-plain-text')
+      seen = Number(board.changeCount)
+    }
+    say({written: mine})
+  }
+}
+'''
+
+CLIP_READY: Final = "clip: ready"       # what the watch prints once it watches; `clip start` waits for it
+CLIP_START_WAIT: Final = 30             # s `clip start` waits for that
+CLIP_STOP_WAIT: Final = 10              # s `clip stop` waits for the watch to end
+CLIP_SLIVER: Final = 0.5                # a piece lower than this share of the usual line is what an edge left of one
+CLIP_ALIKE: Final = 0.6                 # a line cut by the edge is still this much like itself (0.7 to 0.9 seen)
+CLIP_SAME: Final = 0.9                  # .. and one line of a link is read this alike, or it is none
+
+CLIP_ABOUT: Final = f"""
+Turns screenshots into text: for a text you can see but not select.
+Take one into the clipboard (Ctrl-Cmd-Shift-4), hear the sound, paste.
+
+  {SCRIPT_NAME} clip start            each screenshot is replaced by its text
+  {SCRIPT_NAME} clip start --append   a long text: scroll, one screenshot after
+                               the other, each showing the last whole line
+                               of the one before; no line is repeated
+  {SCRIPT_NAME} clip stop             stop; the text stays in the clipboard"""
+
+
+@dataclass(frozen=True)
+class Piece:
+    """What macOS read in one go, and its box: 0..1 from the bottom left."""
+
+    text: str
+    x: float
+    y: float
+    height: float
+
+
+@dataclass(frozen=True)
+class ClipLine:
+    """One line of the text. An edge line is the first or last of its
+    screenshot: the frame may have cut it, so another copy of it is better."""
+
+    text: str
+    height: float                         # as a share of its screenshot's usual line
+    edge: bool
+
+
+@dataclass(frozen=True)
+class Joined:
+    """The text's lines with a screenshot joined on, and how many of the
+    screenshot's lines the text had already: its link, 0 when none was found.
+    doubtful: the link is ONE line, and the two screenshots read it differently."""
+
+    lines: Tuple[ClipLine, ...]
+    link: int
+    doubtful: bool = False
+
+
+def clip_lines(pieces: Sequence[Piece]) -> Tuple[ClipLine, ...]:
+    """A screenshot's lines, top to bottom, the pieces of one row left to right."""
+    import statistics
+    if not pieces:
+        return ()
+    usual = statistics.median(p.height for p in pieces)
+    rows: List[List[Piece]] = []
+    for p in sorted(pieces, key=lambda p: -(p.y + p.height / 2)):
+        if p.height < CLIP_SLIVER * usual or not p.text.strip():
+            continue
+        first = rows[-1][0] if rows else None
+        if first is not None and abs(first.y + first.height / 2 - p.y - p.height / 2) < usual / 2:
+            rows[-1].append(p)
+        else:
+            rows.append([p])
+    return tuple(ClipLine(" ".join(" ".join(p.text for p in sorted(row, key=lambda p: p.x)).split()),
+                          max(p.height for p in row) / usual, n in (0, len(rows) - 1)) for n, row in enumerate(rows))
+
+
+def _alike(a: str, b: str, least: float) -> float:
+    """How alike two lines are, 0..1; 0 when that is below LEAST (told apart cheaply)."""
+    import difflib
+    m = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    if m.real_quick_ratio() < least or m.quick_ratio() < least:
+        return 0.0
+    r = m.ratio()
+    return r if r >= least else 0.0
+
+
+def clip_join(have: Sequence[ClipLine], shot: Sequence[ClipLine]) -> Joined:
+    """SHOT joined to the text so far by its link: the longest run of lines that
+    both have, up to the end of the one or the other -- so a screenshot taken
+    twice, or of a part the text holds, adds nothing. Without a link all of SHOT
+    is added. Of a line's two copies the one no frame can have cut stays."""
+    for start in range(len(have)):                     # the earliest start is the longest run
+        run = min(len(have) - start, len(shot))
+        best = 0.0
+        for i in range(run):
+            r = _alike(have[start + i].text, shot[i].text, CLIP_ALIKE)
+            best = max(best, r)
+            if r == 0.0:
+                best = 0.0
+                break
+        if best < CLIP_SAME:
+            continue
+        lines = list(have)
+        for i in range(run):
+            old, new = lines[start + i], shot[i]
+            if (new.edge, -new.height) < (old.edge, -old.height):
+                lines[start + i] = new
+        lines.extend(shot[run:])
+        return Joined(tuple(lines), run, run == 1 and have[start].text != shot[0].text)
+    return Joined((*have, *shot), 0)
+
+
+def clip_mode(append: bool) -> str:
+    return "--append" if append else "each screenshot by itself"
+
+
+@dataclass(frozen=True)
+class ClipState:
+    """What a watch says of itself, in its owner file: counts, never a word it read."""
+
+    append: bool
+    since: str                            # YYYY-MM-DD_HH:MM
+    shots: int = 0
+    lines: int = 0
+    chars: int = 0
+    unlinked: str = ""                    # the numbers of the screenshots without a link: "3,5"
+    doubtful: str = ""                    # .. of those whose link is one line read two ways
+    unread: int = 0                       # screenshots macOS found no text in
+
+    def written(self) -> str:
+        return (f"append={int(self.append)} since={self.since} shots={self.shots} lines={self.lines} chars={self.chars} "
+                f"unlinked={self.unlinked} doubtful={self.doubtful} unread={self.unread}")
+
+    @staticmethod
+    def parsed(line: str) -> ClipState:
+        """From the owner file's whole line, "pid=.. at=.. doing=<written()>"."""
+        d = {k: v for k, _, v in (w.partition("=") for w in line.partition("doing=")[2].split())}
+
+        def number(key: str) -> int:
+            return int(d[key]) if d.get(key, "").isdigit() else 0
+        return ClipState(d.get("append") == "1", d.get("since", "?"), number("shots"), number("lines"), number("chars"),
+                         d.get("unlinked", ""), d.get("doubtful", ""), number("unread"))
+
+    def mode(self) -> str:
+        day, _, at = self.since.partition("_")
+        today = f"{datetime.datetime.now():%Y-%m-%d}"
+        return f"{clip_mode(self.append)}, since {at if day == today else f'{day} {at}'}"
+
+
+@dataclass(frozen=True)
+class ClipOwner:
+    """Who holds the watch's folder. pid None: it has just been made."""
+
+    pid: Optional[int]
+    alive: bool
+    state: ClipState
+
+
+def clip_owner(s: Settings) -> Optional[ClipOwner]:
+    """The watch there is -- alive only when its pid still runs a watch: after a
+    restart the number may be another program's."""
+    folder = s.state_dir / "clip"
+    if not folder.is_dir():
+        return None
+    pid, line = owner_of(folder)
+    if pid is None:                       # just made -- or by a watch killed before it could write its name
+        try:
+            alive = time.time() - folder.stat().st_mtime < CLIP_START_WAIT
+        except FileNotFoundError:
+            return None
+    else:
+        alive = _alive(pid) and "clip watch" in _run(["/bin/ps", "-ww", "-o", "command=", "-p", str(pid)]).stdout
+    return ClipOwner(pid, alive, ClipState.parsed(line))
+
+
+def clip_remove(s: Settings) -> None:
+    folder = s.state_dir / "clip"
+    with contextlib.suppress(OSError):
+        for left in list(folder.iterdir()):   # the owner file, and one half written
+            left.unlink()
+        folder.rmdir()
+
+
+def clip_take(s: Settings) -> Path:
+    """The watch's folder, taken by an atomic mkdir: there is one watch at a time."""
+    folder = s.state_dir / "clip"
+    try:
+        s.state_dir.mkdir(parents=True, exist_ok=True)
+        while True:
+            try:
+                folder.mkdir()
+                return folder
+            except FileExistsError:
+                was = clip_owner(s)
+                if was is not None and was.alive:
+                    err("00026", f"already watching [pid {was.pid or 'not written yet'}]")
+                clip_remove(s)
+    except OSError as e:
+        err("00027", f"cannot make the watch's folder {folder}: {e.strerror}")
+
+
+def clip_heard(helper: subprocess.Popen[str]) -> Optional[Dict[str, Any]]:
+    """The helper's next message, waited for; None when it is gone."""
+    import json
+    assert helper.stdout is not None, "stdout is a pipe"
+    line = helper.stdout.readline()
+    if not line:
+        return None
+    try:
+        told: object = json.loads(line)
+    except ValueError:
+        return None
+    return cast(Dict[str, Any], told) if isinstance(told, dict) else None
+
+
+def clip_sound(name: str) -> None:
+    """A sound, not waited for: nothing else may show, or take the focus."""
+    with contextlib.suppress(OSError):
+        subprocess.Popen([EXT.player, f"/System/Library/Sounds/{name}.aiff"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def clip_watch(s: Settings, append: bool) -> int:
+    """The watch itself, which `clip start` puts in the background: the text is
+    in its memory and in the clipboard, nowhere else. It ends on SIGTERM
+    (`clip stop`), or when its helper dies twice with nothing read in between."""
+    import json
+    phase("watching the clipboard")
+    folder = clip_take(s)
+    helper: Optional[subprocess.Popen[str]] = None
+    try:
+        state = ClipState(append, f"{datetime.datetime.now():%Y-%m-%d_%H:%M}")
+        write_owner(folder, state.written())
+        have: Tuple[ClipLine, ...] = ()
+        spare, announced, sound = 1, False, ""
+        while True:
+            if helper is None:
+                helper = subprocess.Popen([EXT.osascript, "-l", "JavaScript", "-e", _JS_CLIP, EXT.clipboard],
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                          text=True, encoding="utf-8")
+            told = clip_heard(helper)
+            if told is None:
+                helper.kill()
+                helper = None
+                if not spare:
+                    clip_sound("Basso")
+                    err("00028", "macOS' reader ended twice in a row -- the watch is over")
+                spare -= 1
+                continue
+            if "ready" in told:
+                if not announced:
+                    print(CLIP_READY, flush=True)
+                    # from here on nobody listens: a closed terminal must not end the watch
+                    null = os.open(os.devnull, os.O_WRONLY)
+                    for fd in (1, 2):
+                        os.dup2(null, fd)
+                    os.close(null)
+                    announced = True
+                continue
+            if "written" in told:
+                if told["written"]:            # else something newer is there, and is looked at next
+                    clip_sound(sound)
+                continue
+            spare = 1
+            if "failed" in told:
+                OUT.record(f"clip: macOS could not read a screenshot: {told['failed']}")
+            raw = cast(List[List[Any]], told.get("lines") or [])
+            shot = clip_lines([Piece(str(p[0]), float(p[1]), float(p[2]), float(p[4])) for p in raw])
+            text: Optional[str] = None
+            if shot:
+                n = state.shots + 1
+                joined = clip_join(have, shot) if append else Joined(shot, 0)
+                lost = append and bool(have) and not joined.link
+                have = joined.lines
+                text = " ".join(ln.text for ln in have)
+                state = dataclasses.replace(
+                    state, shots=n, lines=len(have), chars=len(text),
+                    unlinked=",".join(filter(None, (state.unlinked, str(n) if lost else ""))),
+                    doubtful=",".join(filter(None, (state.doubtful, str(n) if joined.doubtful else ""))))
+                sound = "Basso" if lost or joined.doubtful else "Tink"
+            else:
+                state = dataclasses.replace(state, unread=state.unread + 1)
+                clip_sound("Basso")
+            write_owner(folder, state.written())
+            assert helper.stdin is not None, "stdin is a pipe"
+            with contextlib.suppress(OSError):     # it is gone: the next look says so
+                helper.stdin.write(json.dumps({"text": text}) + "\n")
+                helper.stdin.flush()
+    except _Terminated:                            # `clip stop`: how a watch ends
+        return 0
+    finally:
+        if helper is not None:
+            helper.kill()                          # never waited for: see _JS_CLIP
+        clip_remove(s)
+
+
+def clip_start(s: Settings, c: Cli) -> int:
+    """The watch, started in the background; back once it watches."""
+    import select
+    now = clip_owner(s)
+    if now is not None and now.alive:
+        if now.state.append != c.append:
+            err("00029", f"already watching, {clip_mode(now.state.append)} -- '{SCRIPT_NAME} clip stop' first")
+        OUT.msg(f" >>> already watching, {now.state.mode()}   [pid {now.pid or 'not written yet'}]")
+        return 0
+    argv = [sys.executable, os.path.realpath(__file__), *(["--config", os.path.abspath(c.config)] if c.config else []),
+            *([] if c.log is None else ["--log" if c.log else "--no-log"]), "clip", "watch", *(["--append"] if c.append else [])]
+    phase("starting the watch")
+    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         start_new_session=True, cwd="/")
+    assert p.stdout is not None, "stdout is a pipe"
+    heard, until = b"", time.monotonic() + CLIP_START_WAIT
+    ready = CLIP_READY.encode()
+    try:
+        while ready not in heard and select.select([p.stdout], [], [], max(0.0, until - time.monotonic()))[0]:
+            part = os.read(p.stdout.fileno(), 65536)
+            if not part:
+                break
+            heard += part
+        p.stdout.close()
+    finally:                                       # Ctrl-C here ends it too: nobody was told that it watches
+        if ready not in heard:
+            p.terminate()
+    if ready not in heard:
+        said = heard.decode("utf-8", "replace").strip().splitlines()
+        err("00030", f"the watch did not start: {said[-1] if said else f'no word from it in {CLIP_START_WAIT}s'}")
+    OUT.msg(f" >>> watching the clipboard, {clip_mode(c.append)}   [pid {p.pid}]")
+    OUT.msg(f"    > take screenshots with Ctrl-Cmd-Shift-4; '{SCRIPT_NAME} clip stop' ends it")
+    return 0
+
+
+def clip_stop(s: Settings) -> int:
+    now = clip_owner(s)
+    if now is None or not now.alive:
+        clip_remove(s)
+        OUT.msg(" >>> not watching -- nothing to stop")
+        return 0
+    if now.pid is None:
+        err("00031", "a watch is just being started -- try again in a moment")
+    phase("stopping the watch")
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(now.pid, signal.SIGTERM)
+    until = time.monotonic() + CLIP_STOP_WAIT
+    while (s.state_dir / "clip").is_dir():
+        if time.monotonic() > until:
+            err("00032", f"the watch [pid {now.pid}] did not end in {CLIP_STOP_WAIT}s")
+        time.sleep(0.05)
+    OUT.msg(f" >>> stopped   [{clip_counts(now.state) or 'no screenshot was read'}]")
+    return 0
+
+
+def clip_counts(st: ClipState) -> str:
+    """'2001 characters, 18 lines, from 4 screenshots', or "" before the first."""
+    def many(n: int, one: str) -> str:
+        return f"{n} {one}{'' if n == 1 else 's'}"
+    if not st.shots:
+        return ""
+    return (f"{many(st.chars, 'character')}, {many(st.lines, 'line')}, "
+            f"{'from' if st.append or st.shots == 1 else 'the last of'} {many(st.shots, 'screenshot')}")
+
+
+def clip_status(s: Settings) -> int:
+    now = clip_owner(s)
+    if now is None:
+        OUT.result("CLIP      not watching")
+    elif not now.alive:
+        OUT.result(f"CLIP      not watching -- the last watch was ended from outside   [pid {now.pid} is gone]")
+    else:
+        st = now.state
+        OUT.result(f"CLIP      watching, {st.mode()}   [pid {now.pid or 'not written yet'}]")
+        OUT.result(f"TEXT      {clip_counts(st) or 'nothing yet'}")
+        if st.unlinked:
+            OUT.result(f"LINK      NOT FOUND for screenshot {st.unlinked} -- all of it was added; text may be missing before it")
+        if st.doubtful:
+            OUT.result(f"LINK      DOUBTFUL for screenshot {st.doubtful} -- one line shared, and read two ways; let two overlap")
+        if st.unread:
+            OUT.result(f"UNREAD    {st.unread} screenshot{'' if st.unread == 1 else 's'} without a text macOS could read -- take it again")
+    OUT.det(f"          state {s.state_dir / 'clip'}")
+    OUT.result(CLIP_ABOUT)
+    return 0
+
+
+def cmd_clip(s: Settings, c: Cli) -> int:
+    if c.clip == "start":
+        return clip_start(s, c)
+    if c.clip == "stop":
+        return clip_stop(s)
+    if c.clip == "watch":
+        return clip_watch(s, c.append)
+    return clip_status(s)
+
+
 # --- 5. status, reset -------------------------------------------------------
 
 def cmd_status(s: Settings) -> int:
@@ -2069,7 +2529,7 @@ def cmd_test_mail(s: Settings) -> int:
             f"Config:  {s.files[0] if s.files else 'none (built-in defaults)'}\nVersion: {version_line()}")
     rc = send_alert(s.notify_cmd, f"{SCRIPT_NAME} test mail", "test alert -- a test mail went out too", body)
     if rc != 0:
-        err("00026", f"test mail NOT sent to {s.notify_cmd}'s default recipient [{s.notify_cmd} rc {rc}]")
+        err("00033", f"test mail NOT sent to {s.notify_cmd}'s default recipient [{s.notify_cmd} rc {rc}]")
     OUT.result(f" >>> test mail sent to {s.notify_cmd}'s default recipient [{s.notify_cmd} rc {rc}]")
     return 0
 
@@ -2083,7 +2543,7 @@ def create_config(target: Optional[str]) -> int:
         with p.open("x", encoding="utf-8") as f:
             f.write(DEFAULT_CONFIG)
     except FileExistsError:
-        err("00027", f"{p} exists -- never written over (compare: {SCRIPT_NAME} --create-config | diff - {p})")
+        err("00034", f"{p} exists -- never written over (compare: {SCRIPT_NAME} --create-config | diff - {p})")
     OUT.result(f" >>> wrote the default config to {p}")
     return 0
 
@@ -2093,6 +2553,7 @@ def create_config(target: Optional[str]) -> int:
 HELP: Final = f"""\
 usage: {SCRIPT_NAME} [OPTIONS] [--] [<FILE>..]
        {SCRIPT_NAME} [OPTIONS] status | reset [go]
+       {SCRIPT_NAME} [OPTIONS] clip [start [--append] | stop]
 
 Make scanned PDFs and pictures (JPEG, PNG, TIFF) searchable with DEVONthink's
 OCR (the ABBYY FineReader engine). Each document that is OCRed is REPLACED
@@ -2142,6 +2603,15 @@ COMMANDS
   reset [go]              clear what a killed run left: a mutex whose owner
                           is gone, its work folder (copies only). Shows what
                           it would do; 'go' does it. A live run is left alone.
+  clip                    text from screenshots: is it watching, its counts,
+                          and how it is used
+  clip start [--append]   watch the clipboard: each new screenshot in it is
+                          replaced by its text, lines joined with one space;
+                          a sound says it is done.
+                          --append: the text of all screenshots since start;
+                          lines the new one shows again are not repeated. No
+                          such line: all of it is added, with a warning sound
+  clip stop               stop watching; the text stays in the clipboard
 
 OPTIONS
   -f, --file <FILE>         read the names to OCR from FILE, one per line
@@ -2182,8 +2652,10 @@ EXAMPLES
 
 @dataclass
 class Cli:
-    command: str = "ocr"                  # ocr, status, reset, help
+    command: str = "ocr"                  # ocr, status, reset, clip, help
     go: bool = False
+    clip: str = ""                        # start, stop; watch: the background process itself; "": its status
+    append: bool = False
     files: List[str] = field(default_factory=lambda: [])
     files_given: bool = False
     file_list: Optional[str] = None
@@ -2215,12 +2687,14 @@ def parse_cli(argv: Sequence[str]) -> Cli:
     rest = False
     for a in it:
         if rest or not a.startswith("-") or a == "-":
-            if not rest and not c.files and c.command == "ocr" and a in ("status", "reset"):
+            if not rest and not c.files and c.command == "ocr" and a in ("status", "reset", "clip"):
                 c.command = a
             elif not rest and c.command == "reset" and a == "go":
                 c.go = True
+            elif not rest and c.command == "clip" and not c.clip and a in ("start", "stop", "watch"):
+                c.clip = a
             elif not rest and not c.files and a in GONE_VERBS and not os.path.lexists(a):
-                err("00028", f"'{a}' {GONE_VERBS[a]}")
+                err("00035", f"'{a}' {GONE_VERBS[a]}")
             else:
                 c.files.append(a)
                 c.files_given = True
@@ -2241,6 +2715,8 @@ def parse_cli(argv: Sequence[str]) -> Cli:
             c.dbg = True
         elif a in ("-F", "--force"):
             c.force = True
+        elif a == "--append":
+            c.append = True
         elif a == "--keep-originals":
             c.keep_originals = True
         elif a in ("-l", "--log"):
@@ -2250,10 +2726,10 @@ def parse_cli(argv: Sequence[str]) -> Cli:
         elif key in ("-f", "--file", "--move-failed-to", "--config"):
             v = val if eq else next(it, None)
             if not v:
-                err("00029", f"{key} needs a value ({SCRIPT_NAME} --help)")
+                err("00036", f"{key} needs a value ({SCRIPT_NAME} --help)")
             if key == "--move-failed-to":
                 if not Path(v).is_dir():
-                    err("00030", f"--move-failed-to '{v}' is not a folder -- create it, or leave it out to keep "
+                    err("00037", f"--move-failed-to '{v}' is not a folder -- create it, or leave it out to keep "
                                  f"failed documents where they are")
                 c.move_failed_to = v
             elif key == "--config":
@@ -2264,10 +2740,16 @@ def parse_cli(argv: Sequence[str]) -> Cli:
             c.command = "help"
         else:
             verb = a.lstrip("-")
-            hint = f" -- you mean `{SCRIPT_NAME} {verb}`" if verb in ("reset",) else f" ({SCRIPT_NAME} --help)"
-            err("00031", f"no such option '{a}'{hint}")
+            hint = f" -- you mean `{SCRIPT_NAME} {verb}`" if verb in ("reset", "clip") else f" ({SCRIPT_NAME} --help)"
+            if a == "--smart-append":
+                hint = " -- you mean --append: it skips repeated lines itself"
+            err("00038", f"no such option '{a}'{hint}")
     if c.command in ("status", "reset") and c.files:
-        err("00032", f"'{c.command}' takes no files: {' '.join(c.files)[:60]}")
+        err("00039", f"'{c.command}' takes no files: {' '.join(c.files)[:60]}")
+    if c.command == "clip" and c.files:
+        err("00040", f"'clip' takes start or stop, or nothing -- not '{' '.join(c.files)[:60]}'")
+    if c.append and c.clip not in ("start", "watch"):
+        err("00041", f"--append goes with '{SCRIPT_NAME} clip start'")
     return c
 
 
@@ -2280,7 +2762,7 @@ def setup_output(s: Settings, c: Cli, argv: Sequence[str]) -> None:
             s.logfile.parent.mkdir(parents=True, exist_ok=True)
             OUT.log = s.logfile.open("a", encoding="utf-8")
         except OSError as e:
-            err("00033", f"cannot write the LOGFILE {s.logfile}: {e.strerror} (-L runs without one)")
+            err("00042", f"cannot write the LOGFILE {s.logfile}: {e.strerror} (-L runs without one)")
         OUT.record(f"==== {SCRIPT_NAME} {shlex.join(argv)}   [in {Path.cwd()}]")
 
 
@@ -2301,7 +2783,7 @@ def run(argv: Sequence[str]) -> int:
     if c.move_failed_to is not None:
         s = dataclasses.replace(s, move_failed_to=c.move_failed_to)
     elif s.move_failed_to and not Path(s.move_failed_to).is_dir():
-        err("00034", f"MOVE_FAILED_TO '{s.move_failed_to}' is not a folder ({s.files[0] if s.files else 'config'})")
+        err("00043", f"MOVE_FAILED_TO '{s.move_failed_to}' is not a folder ({s.files[0] if s.files else 'config'})")
     setup_output(s, c, argv)
     if c.command == "test-mail":
         return cmd_test_mail(s)
@@ -2309,6 +2791,8 @@ def run(argv: Sequence[str]) -> int:
         return cmd_status(s)
     if c.command == "reset":
         return cmd_reset(s, c.go)
+    if c.command == "clip":
+        return cmd_clip(s, c)
     return cmd_ocr(s, c)
 
 
@@ -2335,7 +2819,7 @@ def main(argv: Sequence[str]) -> int:
                   f"document in hand; run it again to go on")
         return 143
     except OSError as e:
-        OUT.error(f"ERROR 00035 [1]: while {_phase}: {e.strerror or e}" + (f": {e.filename}" if e.filename else ""))
+        OUT.error(f"ERROR 00044 [1]: while {_phase}: {e.strerror or e}" + (f": {e.filename}" if e.filename else ""))
         return 1
     except Exception as e:   # a bug: one line here, the trace in a file  # noqa: BLE001
         where = trace_file()
@@ -2343,7 +2827,7 @@ def main(argv: Sequence[str]) -> int:
             where.write_text(f"{version_line()}\nargv: {list(argv)}\n\n{traceback.format_exc()}", encoding="utf-8")
         except OSError:
             where = Path("(not written)")
-        OUT.error(f"ERROR 00036 [70]: unexpected {type(e).__name__} while {_phase} -- the trace: {where}")
+        OUT.error(f"ERROR 00045 [70]: unexpected {type(e).__name__} while {_phase} -- the trace: {where}")
         return 70
     finally:
         if OUT.log is not None:
@@ -2399,9 +2883,37 @@ def t_mkpdf(path: Path, pages: int, producer: str, text: str = "Hello OCR") -> P
 #   hang            sleep long (my-ocr's timeout fires)
 # For the second reader it prints <dir>/reader.plan (its JSON), "fail" fails,
 # without one it read nothing. Every call is recorded in <dir>/engine.calls.
+# As clip's helper (its script comes as an argument) it takes each line that is
+# added to <dir>/clip.shots for a screenshot -- its message in JSON, "die" ends
+# it -- and adds the answer to <dir>/clip.written.
 _T_ENGINE: Final = r'''#!/usr/bin/env python3
 import os, shutil, sys, time
 d = os.environ["MY_OCR_T_DIR"]
+if "-e" in sys.argv:
+    import json
+    def held(name):
+        p = os.path.join(d, name)
+        return open(p, encoding="utf-8").read().splitlines() if os.path.exists(p) else []
+    parent = os.getppid()
+    print('{"ready":true}', flush=True)
+    while os.getppid() == parent:
+        n, shots = len(held("clip.taken")), held("clip.shots")
+        if n >= len(shots):
+            time.sleep(0.02); continue
+        with open(os.path.join(d, "clip.taken"), "a") as f:
+            f.write("x\n")
+        shot = json.loads(shots[n])
+        if shot == "die":
+            sys.exit(1)
+        print(json.dumps(shot), flush=True)
+        reply = sys.stdin.readline()
+        if not reply:
+            break
+        with open(os.path.join(d, "clip.written"), "a", encoding="utf-8") as f:
+            f.write(reply)
+        if json.loads(reply)["text"] is not None:
+            print('{"written":true}', flush=True)
+    sys.exit(0)
 script = sys.stdin.read()
 op = script.splitlines()[0].split(":")[-1]
 args = sys.argv[sys.argv.index("-") + 1:]
@@ -2442,6 +2954,10 @@ _T_NOTIFY: Final = r'''#!/bin/sh
 exit "$(cat "$MY_OCR_T_DIR/notify.rc" 2>/dev/null || echo 0)"
 '''
 
+_T_PLAYER: Final = r'''#!/bin/sh
+echo "$1" >> "$MY_OCR_T_DIR/sound.calls"
+'''
+
 
 class T:
     """One test: its folder, its stubs, what it found wrong."""
@@ -2453,7 +2969,7 @@ class T:
         (folder / "failed").mkdir()
         (folder / "app").mkdir()
         (folder / "helper").mkdir()
-        for name, text in (("osascript", _T_ENGINE), ("my-notify", _T_NOTIFY)):
+        for name, text in (("osascript", _T_ENGINE), ("my-notify", _T_NOTIFY), ("afplay", _T_PLAYER)):
             (folder / name).write_text(text, encoding="utf-8")
             (folder / name).chmod(0o755)
 
@@ -3259,6 +3775,309 @@ def t_mutex(t: T) -> None:
     mutex.rmdir()
 
 
+# What macOS read on four real screenshots of one text in its scrolling box, and on
+# a fifth of another text: [text, x, y, width, height] a line. The box cut the last
+# line of A and of C and the first of D in half; B and D begin inside the one before.
+_T_CLIP_A: Final[List[List[Any]]] = [
+    ["cell intention worker marketing record role assistance manager analyst money significance cash problem while thing price", 0.017, 0.782, 0.968, 0.13],
+    ["procedure estate condition resource work metal director excitement literature agency table introduction weakness", 0.017, 0.613, 0.908, 0.13],
+    ["student freedom country funeral power weakness platform half celebration supermarket error sound performance", 0.016, 0.446, 0.916, 0.139],
+    ["process mind improvement drama cheek chapter topic system web piano case answer skill news paint music access way", 0.017, 0.277, 0.955, 0.139],
+    ["development worker setting product accident note frame chest passenger garden reputation proposal poet earth impact", 0.017, 0.119, 0.959, 0.129],
+    ["iccule cence hottom fortline calt fire hath analvet note teacher tack antartainment curreney comnetition hand caccion", 0.016, 0.008, 0.93, 0.081],
+]
+_T_CLIP_B: Final[List[List[Any]]] = [
+    ["development worker setting product accident note frame chest passenger garden reputation proposal poet earth impact", 0.017, 0.812, 0.959, 0.139],
+    ["issue sense bottom fortune salt fire bath analyst note teacher task entertainment currency competition hand session", 0.016, 0.653, 0.93, 0.13],
+    ["feature gene person mall confusion impression investment voice date suggestion address philosophy society population", 0.016, 0.483, 0.956, 0.142],
+    ["cookie understanding cousin student freedom music card task topic aspect committee subject drawer soil scene", 0.017, 0.286, 0.892, 0.173],
+    ["distribution storage farmer ball practice department part industry truth protection conclusion thought honey extent", 0.017, 0.149, 0.92, 0.139],
+    ["performance departure focus estate tax republic agency sign friendship moment revolution revenue significance sample", 0.017, 0.008, 0.955, 0.113],
+]
+_T_CLIP_C: Final[List[List[Any]]] = [
+    ["performance departure focus estate tax republic agency sign friendship moment revolution revenue significance sample", 0.017, 0.822, 0.955, 0.129],
+    ["contribution pollution leadership night mud growth cell version topic response restaurant complaint material", 0.017, 0.657, 0.866, 0.128],
+    ["improvement sympathy improvement morning school inspector disaster balance player construction historian", 0.016, 0.49, 0.878, 0.138],
+    ["atmosphere contribution benefit work program engine ladder advice result fire session payment order account math", 0.017, 0.333, 0.929, 0.139],
+    ["study foundation fortune source method friendship politics review growth operation sport outside note period magazine", 0.017, 0.157, 0.958, 0.137],
+    ["honev fun work oizza data purpose clothes meaning confusion garbage share picture storage voice singer plaver", 0.012, 0.028, 0.9, 0.139],
+]
+_T_CLIP_D: Final[List[List[Any]]] = [
+    ["atmospnere contribution benerit work program engine ladder aavice result tire session payment oraer account math", 0.017, 0.892, 0.927, 0.108],
+    ["study foundation fortune source method friendship politics review growth operation sport outside note period magazine", 0.017, 0.725, 0.958, 0.138],
+    ["honey fun work pizza data purpose clothes meaning confusion garbage share picture storage voice singer player", 0.017, 0.558, 0.894, 0.138],
+    ["personality number customer security note significance river student movie trainer reaction explanation conversation", 0.017, 0.401, 0.933, 0.129],
+    ["piece address class money career committee refrigerator drawer maintenance memory appointment audience life", 0.017, 0.235, 0.907, 0.128],
+    ["intention king restaurant disease measurement theory celebration analysis", 0.016, 0.069, 0.597, 0.127],
+]
+_T_CLIP_OTHER: Final[List[List[Any]]] = [
+    ["president examination energy variation method design chapter university resolution community post obligation", 0.02, 0.771, 0.887, 0.142],
+    ["negotiation thanks animal outcome tennis initiative metal weakness town airport day actor importance desk problem", 0.02, 0.604, 0.93, 0.139],
+    ["promotion technology lady discussion examination boat task egg speech risk solution comparison actor culture", 0.02, 0.446, 0.882, 0.139],
+    ["information highway leader freedom computer week boat ladder form beer emphasis chemistry election field union", 0.017, 0.277, 0.924, 0.139],
+    ["consequence life series property complaint list importance average foundation quality tax excitement recommendation", 0.02, 0.108, 0.946, 0.139],
+    ["rocontion fare recommandation colrco nennla ad intarartion hottom froadom tarm rach danth noam annaaranca naint", 0.02, 0.008, 0.952, 0.071],
+]
+_T_CLIP_TEXT: Final = (
+    "cell intention worker marketing record role assistance manager analyst money significance cash problem while thing price "
+    "procedure estate condition resource work metal director excitement literature agency table introduction weakness "
+    "student freedom country funeral power weakness platform half celebration supermarket error sound performance "
+    "process mind improvement drama cheek chapter topic system web piano case answer skill news paint music access way "
+    "development worker setting product accident note frame chest passenger garden reputation proposal poet earth impact "
+    "issue sense bottom fortune salt fire bath analyst note teacher task entertainment currency competition hand session "
+    "feature gene person mall confusion impression investment voice date suggestion address philosophy society population "
+    "cookie understanding cousin student freedom music card task topic aspect committee subject drawer soil scene "
+    "distribution storage farmer ball practice department part industry truth protection conclusion thought honey extent "
+    "performance departure focus estate tax republic agency sign friendship moment revolution revenue significance sample "
+    "contribution pollution leadership night mud growth cell version topic response restaurant complaint material "
+    "improvement sympathy improvement morning school inspector disaster balance player construction historian "
+    "atmosphere contribution benefit work program engine ladder advice result fire session payment order account math "
+    "study foundation fortune source method friendship politics review growth operation sport outside note period magazine "
+    "honey fun work pizza data purpose clothes meaning confusion garbage share picture storage voice singer player "
+    "personality number customer security note significance river student movie trainer reaction explanation conversation "
+    "piece address class money career committee refrigerator drawer maintenance memory appointment audience life "
+    "intention king restaurant disease measurement theory celebration analysis"
+)
+
+
+def _clip_shot(raw: Sequence[Sequence[Any]]) -> Tuple[ClipLine, ...]:
+    return clip_lines([Piece(r[0], r[1], r[2], r[4]) for r in raw])
+
+
+def _clip_text(lines: Sequence[ClipLine]) -> str:
+    return " ".join(x.text for x in lines)
+
+
+def t_clip_joins_the_real_screenshots(t: T) -> None:
+    """The case clip was made for: 2001 characters, exactly, whatever the box cut."""
+    have: Tuple[ClipLine, ...] = ()
+    links: List[int] = []
+    for raw in (_T_CLIP_A, _T_CLIP_B, _T_CLIP_C, _T_CLIP_D):
+        j = clip_join(have, _clip_shot(raw))
+        t.check(not j.doubtful, f"screenshot {len(links) + 1}: its link is no doubtful one")
+        links.append(j.link)
+        have = j.lines
+    t.check(_clip_text(have) == _T_CLIP_TEXT and len(_T_CLIP_TEXT) == 2001, f"the exact text: {_clip_text(have)!r}")
+    t.check(links == [0, 2, 1, 3], f"each screenshot's link: {links}")
+    for name, raw in (("the last once more", _T_CLIP_D), ("an earlier one once more", _T_CLIP_B), ("the first", _T_CLIP_A)):
+        again = clip_join(have, _clip_shot(raw))
+        t.check(_clip_text(again.lines) == _T_CLIP_TEXT and again.link > 0, f"{name}: adds nothing: {again.link}")
+    other = clip_join(have, _clip_shot(_T_CLIP_OTHER))
+    t.check(other.link == 0 and len(other.lines) == len(have) + len(_clip_shot(_T_CLIP_OTHER)),
+            f"a screenshot of another text: no link, all of it added: {other.link}")
+
+
+def t_clip_lines_of_a_screenshot(t: T) -> None:
+    def said(*p: Tuple[str, float, float, float]) -> List[str]:
+        return [x.text for x in clip_lines([Piece(*q) for q in p])]
+
+    got = said(("right", 0.6, 0.51, 0.1), ("below", 0.0, 0.2, 0.1), ("left", 0.0, 0.5, 0.1))
+    t.check(got == ["left right", "below"], f"one row, left to right, whatever order macOS names it in: {got}")
+    got = said(("l\u0131ne", 0.0, 0.97, 0.03), ("one", 0.0, 0.7, 0.1), ("two", 0.0, 0.5, 0.1))
+    t.check(got == ["one", "two"], f"a sliver of a line at the edge is dropped: {got}")
+    t.check(said() == [], "a picture without text has no line")
+
+
+def t_clip_join_never_guesses(t: T) -> None:
+    def line(text: str, edge: bool = False, height: float = 1.0) -> ClipLine:
+        return ClipLine(text, height, edge)
+
+    text = (line("Xk29 fQ7z LLm0 aa81", True), line("p0Oq 11lI Zz3v 77Rt"), line("mN4b Vc6x 9sDf Gh2j", True))
+    j = clip_join(text, (line("mN4b Vc6x 9sDf Gh2j", True), line("Qw8e Rt5y Ui1o Pa3s", True)))
+    t.check(j.link == 1 and not j.doubtful and len(j.lines) == 4, f"one shared line, read alike: a link: {j}")
+    j = clip_join(text, (line("mN4b Vc6x 9sDf Gh2i", True), line("Qw8e Rt5y Ui1o Pa3s", True)))
+    t.check(j.link == 1 and j.doubtful, f"one shared line, read two ways: which is right nobody can say, so it is said: {j}")
+    j = clip_join(text, (line("mN4b Vc6x 9s", True), line("Qw8e Rt5y Ui1o Pa3s", True)))
+    t.check(j.link == 0 and len(j.lines) == 5, f"half alike is no link: everything stays, with a warning: {j}")
+    j = clip_join(text, (line("p0Oq 11lI Zz3v 77Rt", True), line("mN4b Vc6x 9sDf Gh2j"), line("Qw8e", True)))
+    t.check(j.link == 2 and [x.edge for x in j.lines] == [True, False, False, True], f"the uncut copy of a line stays: {j}")
+    cut = (line("one two three"), line("four fjve sjx seven", True, 0.7))
+    j = clip_join(cut, (line("one two three", True), line("four five six seven", True, 0.9)))
+    t.check(j.lines[-1].text == "four five six seven", f"both at an edge: the taller, less cut one stays: {j}")
+    twice = (line("a b c d", True), line("e f g h"), line("a b c d"), line("e f g h", True))
+    j = clip_join((), twice)
+    t.check(len(j.lines) == 4, f"a text that repeats itself within one screenshot is left as it is: {j}")
+
+
+def t_clip_cli(t: T) -> None:
+    for argv, clip, append in ((["clip"], "", False), (["clip", "start"], "start", False), (["clip", "stop"], "stop", False),
+                               (["clip", "start", "--append"], "start", True), (["--append", "clip", "start"], "start", True)):
+        c = parse_cli(argv)
+        t.check((c.command, c.clip, c.append) == ("clip", clip, append), f"{argv}: {c}")
+    for argv, says in ((["clip", "start", "--smart-append"], "you mean --append"), (["clip", "begin"], "'begin'"),
+                       (["clip", "start", "stop"], "'stop'"), (["clip", "stop", "--append"], "goes with"), (["clip", "--append"], "goes with"),
+                       (["--append", "x.pdf"], "goes with")):
+        rc, _, errs = t.ocr(*argv)
+        t.check(rc == 1 and says in errs and errs.count("\n") == 1, f"{argv}: rc {rc} {errs!r}")
+    rc, out, _ = t.ocr("clip")
+    t.check(rc == 0 and out.splitlines()[0] == "CLIP      not watching" and "clip start --append" in out and "clip stop" in out,
+            f"clip alone: its state and what can be done: {out}")
+    t.check(not (t.dir / "state").exists(), "and it creates nothing")
+    rc, out, _ = t.ocr("clip", "stop")
+    t.check(rc == 0 and out == " >>> not watching -- nothing to stop\n", f"stop without a watch: {out!r}")
+
+
+def _clip_wait(until: Callable[[], bool]) -> bool:
+    for _ in range(400):
+        if until():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def t_clip_watches(t: T) -> None:
+    """A real watch in the background, with a stub in the place of macOS."""
+    import json
+    os.environ["MY_OCR_T_SEAMS"] = str(t.dir)
+    shots, told = t.dir / "clip.shots", t.dir / "clip.written"
+    n = 0
+
+    def shoot(raw: object) -> Optional[str]:
+        """RAW is on the clipboard as a screenshot: what is put in its place."""
+        nonlocal n
+        n += 1
+        with shots.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(raw) + "\n")
+        t.check(_clip_wait(lambda: told.is_file() and len(told.read_text(encoding="utf-8").splitlines()) >= n),
+                f"screenshot {n} is answered")
+        said = told.read_text(encoding="utf-8").splitlines()
+        return cast(Optional[str], json.loads(said[n - 1])["text"]) if len(said) >= n else "(no answer)"
+
+    try:
+        rc, out, errs = t.ocr("--log", "clip", "start", "--append")
+        t.check(rc == 0 and re.match(r" >>> watching the clipboard, --append   \[pid \d+\]\n", out) is not None, f"start: {out}{errs}")
+        rc, out, _ = t.ocr("clip")
+        t.check("CLIP      watching, --append, since " in out and "TEXT      nothing yet" in out, f"status, before the first: {out}")
+        rc, out, _ = t.ocr("clip", "start", "--append")
+        t.check(rc == 0 and " >>> already watching, --append, since " in out, f"a second start starts nothing: {out}")
+        rc, _, errs = t.ocr("clip", "start")
+        t.check(rc == 1 and "already watching, --append -- 'my-ocr clip stop' first" in errs, f"another mode is refused: {errs}")
+        text = ""
+        for raw in (_T_CLIP_A, _T_CLIP_B, _T_CLIP_C):
+            text = shoot({"lines": raw}) or ""
+        t.check(shoot({"lines": []}) is None, "a picture without text stays in the clipboard")
+        shots.open("a", encoding="utf-8").write('"die"\n')        # the helper dies: the next one goes on
+        text = shoot({"lines": _T_CLIP_D}) or ""
+        t.check(text == _T_CLIP_TEXT, f"the exact text, through a helper that died: {text!r}")
+        rc, out, _ = t.ocr("clip")
+        t.check("TEXT      2001 characters, 18 lines, from 4 screenshots\n" in out and "UNREAD    1 screenshot " in out
+                and "LINK" not in out, f"the counts: {out}")
+        shoot({"lines": _T_CLIP_OTHER})
+        rc, out, _ = t.ocr("clip")
+        t.check("LINK      NOT FOUND for screenshot 5 " in out, f"a missing link is said: {out}")
+        t.check(_clip_wait(lambda: len(t.calls("sound")) >= 6), f"a sound for each: {t.calls('sound')}")
+        # nobody waits for a sound, so they may be recorded in another order
+        t.check(sorted(x.rsplit("/", 1)[-1] for x in t.calls("sound")) == ["Basso.aiff"] * 2 + ["Tink.aiff"] * 4,
+                f"another sound for the one without text and the one without a link: {t.calls('sound')}")
+        kept = [p for p in (t.dir / "state").rglob("*") if p.is_file()] + [t.dir / "log"]
+        t.check(len(kept) == 2 and not any(w in p.read_text(encoding="utf-8") for p in kept for w in ("intention", "president")),
+                f"not a word of the text in a file: {kept}")
+        rc, out, _ = t.ocr("clip", "stop")
+        t.check(rc == 0 and out.startswith(" >>> stopped   [") and "from 5 screenshots]" in out, f"stop: {out}")
+        t.check(not (t.dir / "state" / "clip").exists(), "nothing of the watch is left")
+        rc, out, _ = t.ocr("clip", "start")
+        first, second = shoot({"lines": _T_CLIP_A}), shoot({"lines": _T_CLIP_D})
+        t.check(first == _clip_text(_clip_shot(_T_CLIP_A)) and second == _clip_text(_clip_shot(_T_CLIP_D)),
+                "without --append each screenshot gives its own text")
+        rc, out, _ = t.ocr("clip")
+        t.check("watching, each screenshot by itself, since" in out and "the last of 2 screenshots" in out, f"its status: {out}")
+        pid, _ = owner_of(t.dir / "state" / "clip")
+        with shots.open("a", encoding="utf-8") as fh:
+            fh.write('"die"\n"die"\n')
+        t.check(_clip_wait(lambda: not (t.dir / "state" / "clip").exists()), "a helper that dies twice in a row ends the watch")
+        t.check(_clip_wait(lambda: t.calls("sound")[-1].endswith("Basso.aiff")) and pid is not None, "and is heard")
+    finally:
+        t.ocr("clip", "stop")
+        del os.environ["MY_OCR_T_SEAMS"]
+
+
+def t_clip_dead_watch(t: T) -> None:
+    folder = t.dir / "state" / "clip"
+    folder.mkdir(parents=True)
+    (folder / "owner").write_text(f"pid={os.getpid()} at=x doing=append=1 since=2026-01-01_10:00 shots=2\n", encoding="utf-8")
+    rc, out, _ = t.ocr("clip")
+    t.check(rc == 0 and "not watching -- the last watch was ended from outside" in out,
+            f"a pid that runs something else is no watch: {out}")
+    rc, out, _ = t.ocr("clip", "stop")
+    t.check(rc == 0 and "nothing to stop" in out and not folder.exists(), f"stop clears it and ends no stranger: {out}")
+    folder.mkdir()
+    rc, _, errs = t.ocr("clip", "stop")
+    t.check(rc == 1 and "just being started" in errs and folder.is_dir(), f"a watch that has not written its name yet: {errs}")
+    os.utime(folder, (time.time() - 3600, time.time() - 3600))
+    rc, out, _ = t.ocr("clip", "stop")
+    t.check(rc == 0 and not folder.exists(), f"one killed before it could is cleared: {out}")
+
+
+# puts one entry on the pasteboard NAME -- text, picture or both -- and says what text it holds
+_T_CLIP_PUT: Final = r'''
+ObjC.import('AppKit')
+function run([name, text, picture]) {
+  const b = $.NSPasteboard.pasteboardWithName(name)
+  if (text || picture) b.clearContents
+  if (picture) b.setDataForType($.NSData.dataWithContentsOfFile(picture), 'public.png')
+  if (text) b.setStringForType($(text), 'public.utf8-plain-text')
+  return 'holds ' + ObjC.unwrap(b.stringForType('public.utf8-plain-text'))
+}
+'''
+
+
+def t_clip_macos_really(t: T) -> None:
+    """The helper with macOS itself, on a pasteboard of the test's own: the
+    stub cannot tell whether the script it stands for is right."""
+    import json
+    import select
+    if sys.platform != "darwin":
+        return
+    board = f"my-ocr-test.{os.getpid()}"
+    for name, text in (("one", "Speaker 630197"), ("two", "Garden 48125")):
+        t_mkpdf(t.dir / f"{name}.pdf", 1, "S", text=text)
+        _run(["pdftoppm", "-singlefile", "-png", "-r", "150", str(t.dir / f"{name}.pdf"), str(t.dir / name)])
+    started: List[subprocess.Popen[str]] = []
+
+    def osa(script: str, *args: str) -> subprocess.Popen[str]:
+        p = subprocess.Popen(["/usr/bin/osascript", "-l", "JavaScript", "-e", script, *args], text=True, encoding="utf-8",
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        started.append(p)
+        return p
+
+    def heard(p: subprocess.Popen[str], wait: float = 30) -> str:
+        assert p.stdout is not None, "stdout is a pipe"
+        return p.stdout.readline().strip() if select.select([p.stdout], [], [], wait)[0] else "(nothing)"
+
+    def put(text: str = "", name: str = "") -> str:
+        said = heard(osa(_T_CLIP_PUT, board, text, str(t.dir / f"{name}.png") if name else ""))
+        time.sleep(0.5)                       # longer than the helper's look at the clipboard
+        return said
+
+    def reply(text: Optional[str]) -> None:
+        assert helper.stdin is not None, "stdin is a pipe"
+        helper.stdin.write(json.dumps({"text": text}) + "\n")
+        helper.stdin.flush()
+
+    try:
+        put("before the start", "two")
+        helper = osa(_JS_CLIP, board)
+        t.check(heard(helper) == '{"ready":true}', "the helper says when it watches")
+        put("a text")
+        put("a text with a picture", "two")
+        t.check(heard(helper, 0.5) == "(nothing)", "what holds text is passed over, a picture in it or not")
+        put("", "one")
+        said = heard(helper)
+        t.check("Speaker 630197" in said and "Garden" not in said, f"a picture alone is read: {said}")
+        reply("Gärtner \u201e1\u201c")
+        t.check(heard(helper) == '{"written":true}' and put() == "holds Gärtner \u201e1\u201c", "its text takes its place")
+        t.check(heard(helper, 0.8) == "(nothing)", "its own text is not looked at")
+        put("", "two")
+        said = heard(helper)
+        t.check("Garden 48125" in said, f"the next picture is read: {said}")
+        put("newer")
+        reply("too late")
+        t.check(heard(helper) == '{"written":false}' and put() == "holds newer", "a newer entry is never written over")
+    finally:
+        for p in started:
+            p.kill()                          # never waited for: see _JS_CLIP
+
+
 def t_status(t: T) -> None:
     """my-scan reads the first line: '^OCR       BUSY' or idle."""
     rc, out, _ = t.ocr("status")
@@ -3603,13 +4422,13 @@ def t_run_tests_titles(t: T) -> None:
             and len({x.split("\t")[0] for x in lines}) == len(TESTS),
             f"--list: a unique title and its function per test, in TESTS' order: rc {rc} {out[:300]!r}")
     rc, _, errs = t.run(["--run-tests", "--list", "extra"])
-    t.check(rc == 1 and "ERROR 00037" in errs, f"--list with extra arg fails: rc {rc} {errs!r}")
+    t.check(rc == 1 and "ERROR 00046" in errs, f"--list with extra arg fails: rc {rc} {errs!r}")
     rc, _, errs = t.run(["--run-tests", "--titles"])
-    t.check(rc == 1 and "ERROR 00038" in errs, f"--titles without FILE fails: rc {rc} {errs!r}")
+    t.check(rc == 1 and "ERROR 00047" in errs, f"--titles without FILE fails: rc {rc} {errs!r}")
     rc, _, errs = t.run(["--run-tests", "--titles", str(t.dir / "no-such-file")])
-    t.check(rc == 1 and "ERROR 00039" in errs, f"--titles with missing FILE fails: rc {rc} {errs!r}")
+    t.check(rc == 1 and "ERROR 00048" in errs, f"--titles with missing FILE fails: rc {rc} {errs!r}")
     rc, _, errs = t.run(["--run-tests", "a", "b"])
-    t.check(rc == 1 and "ERROR 00040" in errs, f"--run-tests with two args fails: rc {rc} {errs!r}")
+    t.check(rc == 1 and "ERROR 00049" in errs, f"--run-tests with two args fails: rc {rc} {errs!r}")
     env = {k: v for k, v in os.environ.items() if not k.startswith("MY_OCR_")}
 
     def sub(*args: str) -> Tuple[int, List[str], str]:
@@ -3659,6 +4478,8 @@ TESTS: Final[List[Callable[[T], None]]] = [
     t_engine_error_is_one_document, t_engine_unreachable_stops_untouched,
     t_no_addon_refuses_untouched,
     t_timeout_retry_resolves, t_timeout_twice_stops, t_original_never_absent, t_keep_originals, t_skips, t_stdin_only_when_no_names,
+    t_clip_joins_the_real_screenshots, t_clip_lines_of_a_screenshot, t_clip_join_never_guesses, t_clip_cli,
+    t_clip_watches, t_clip_dead_watch, t_clip_macos_really,
     t_mutex, t_status, t_reset_two_phase, t_config_read_never_run, t_create_config,
     t_site_conf_gives_the_bases_and_the_search, t_output_layers, t_ctrl_c,
     t_bug_trace, t_test_mail, t_notify_cmd_is_the_configs, t_version, t_version_counts_from_the_release, t_help_claims, t_python39_grammar, t_applescript_words, t_waits_for_inbox, t_sweep_reads_children_once,
@@ -3671,6 +4492,7 @@ def use_test_seams(folder: str) -> None:
     d = Path(folder)
     EXT.dt_app, EXT.osascript, EXT.trash_dir, EXT.osa_grace = d / "app", str(d / "osascript"), d / "Trash", 1
     EXT.dt_ocr_helper = d / "helper"
+    EXT.player, EXT.clipboard = str(d / "afplay"), "my-ocr-test"     # never the user's clipboard
     EXT.site_conf = d / "site.conf"     # absent unless a test writes it
 
 
@@ -3687,24 +4509,24 @@ def run_tests(args: Sequence[str]) -> int:
     unknown: List[str] = []
     if bool(args) and args[0] == "--list":
         if len(args) > 1:
-            err("00037", f"--run-tests --list takes no argument, got {len(args) - 1}")
+            err("00046", f"--run-tests --list takes no argument, got {len(args) - 1}")
         sys.stdout.write("".join(f"{test_title(f)}\t{f.__name__}\n" for f in TESTS))
         return 0
     if bool(args) and args[0] == "--titles":
         if len(args) != 2:
-            err("00038", f"--run-tests --titles takes one FILE of test titles, got {len(args) - 1}")
+            err("00047", f"--run-tests --titles takes one FILE of test titles, got {len(args) - 1}")
         try:
             with open(args[1], encoding="utf-8", errors="replace") as fh:
                 want = [ln.rstrip("\n") for ln in fh if ln.strip()]
         except OSError as e:
-            err("00039", f"--run-tests --titles: {args[1]} cannot be read ({e.strerror}) -- name a file of test "
+            err("00048", f"--run-tests --titles: {args[1]} cannot be read ({e.strerror}) -- name a file of test "
                          f"titles, one a line")
         by_title = {test_title(f): f for f in TESTS}
         unknown = [x for x in want if x not in by_title]
         chosen = [by_title[x] for x in dict.fromkeys(want) if x in by_title]
     else:
         if len(args) > 1:
-            err("00040", f"--run-tests takes at most one FILTER, got {len(args)}")
+            err("00049", f"--run-tests takes at most one FILTER, got {len(args)}")
         name_filter = args[0] if args else ""
         chosen = [f for f in TESTS if name_filter in test_title(f)]
     print(f"1..{len(chosen)}", flush=True)

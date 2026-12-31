@@ -20,6 +20,9 @@ second pass, on this Mac.
 Input may be **PDF, JPEG, PNG or TIFF**. A picture becomes a PDF of the same
 name beside it (never over an existing one).
 
+Apart from documents, `my-ocr clip` turns **screenshots in the clipboard into
+text** ("Text from screenshots", below).
+
 ## What happens to one document
 
 1. **Checks.** Skipped and left where they are: documents already OCRed (their
@@ -120,12 +123,57 @@ misconfigured OCR -- cannot hide in the success total.
   the next run removes. DEVONthink records a killed run left in `/my-ocr` are
   deleted by the next run -- that group only, never another record.
 
+## Text from screenshots: `my-ocr clip`
+
+For a text you can see but not select. `my-ocr clip start` watches the
+clipboard: take a screenshot into it (Ctrl-Cmd-Shift-4), hear a sound, paste
+the text. `my-ocr clip stop` ends it; `my-ocr clip` says whether it watches and
+how many characters it has.
+
+A text longer than its box: `my-ocr clip start --append`, then scroll and take
+one screenshot after the other. **Let each one show the last whole line of the
+one before.** my-ocr finds that line and adds only what follows it:
+
+```
+ screenshot 1          screenshot 2           the clipboard
+ process mind ..       development worker ..  process mind ..
+ development worker    issue sense ..         development worker ..
+ (issue sense, cut)    feature gene ..        issue sense ..
+                                              feature gene ..
+```
+
+A line cut by the edge of the box is taken from the screenshot that shows it
+whole. A screenshot of what the text holds already adds nothing. Two things are
+said by another sound, and in `my-ocr clip` with the screenshot's number: no
+line was found again (LINK NOT FOUND: all of it was added, and text may be
+missing before it), and the only line shared was read in two ways (LINK
+DOUBTFUL: one of the two is wrong). A picture without text stays in the
+clipboard, with the same sound.
+
+Take the text alone into the picture: a title or a button in it is read as
+text, too. Lines are joined with one space.
+
+macOS reads the screenshots on this Mac, without correcting words. Signs that
+look alike (`0 O`, `1 l I`) can still be mixed up in a text that is not made of
+words: about 4 % of the characters in a test with 12,100 random ones, none in a
+text of 2001 characters made of words. DEVONthink was no more exact (2.9 %
+against 2.8 % on the same 1914 random characters) and 15 times slower.
+
+Only pictures are looked at. What else you copy is passed over by its type and
+never read; neither text nor picture is stored or logged -- `STATE_DIR/clip`
+holds the watch's pid, its mode and its counts. Until `stop`, though, every
+picture you copy is replaced by its text, one that carries text or a file's name
+beside it excepted. No window opens and no application loses the focus.
+
 ## Commands
 
 ```sh
 my-ocr [OPTIONS] [FILES]    OCR them (the files from the command line, --file, else stdin)
 my-ocr status               is an OCR running, on which document; DEVONthink and its settings; HEALTH
 my-ocr reset [go]           clear what a killed run left: a mutex whose owner is gone, its work folder
+my-ocr clip                 is it watching the clipboard, its counts, and how it is used
+my-ocr clip start [--append]  each new screenshot in the clipboard becomes its text (--append: one long text)
+my-ocr clip stop            stop watching; the text stays in the clipboard
 my-ocr --version            the version, +N commits of my-ocr past its release commit, a build id
 my-ocr --run-tests [FILTER] the built-in tests (TAP); DEVONthink is a stub, nothing is OCRed
                             (--list and --titles FILE for my-rollout's commit gate)
@@ -227,3 +275,18 @@ pick-up.
   them: a result nothing has checked never replaces an original.
 - `python3` 3.9 or later, standard library only.
 - `my-notify`, for the alerts.
+
+`my-ocr clip` needs macOS and `python3` alone.
+
+## Learned
+
+### 2026-12-31 18:00  #FROM:`osascript -l JavaScript` (macOS 26.7.1)
+
+- It answers within 0.05 s, but at times its process ends only 79 s and more
+  later (three at once, all released at the same moment; cause unknown).
+- Vision's language correction changes nothing on random characters (506 of
+  12,100 wrong with it, 503 without) and can harm words: it read `foundation`
+  as `fondation`, and right without.
+
+So `clip` keeps one helper for the whole watch, never waits for one to end, and
+reads without correction.

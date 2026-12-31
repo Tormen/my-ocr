@@ -7,3 +7,19 @@ launcher	t_version_counts_from_the_release	starts a copy of my-ocr.py as a progr
 _on_term	t_ctrl_c	SIGTERM handler installed at module level: reached only by a real SIGTERM
 main	t_bug_trace	main's exit: a bug, 70 and a trace file
 main	t_ctrl_c	main's exit: SIGINT 130 and SIGTERM 143
+launcher	t_clip_watches	starts my-ocr.py as a program: clip start runs clip watch in the background
+cmd_clip	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
+clip_start	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
+clip_stop	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
+clip_status	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
+clip_counts	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
+clip_mode	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
+clip_watch	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
+clip_take	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
+clip_remove	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
+clip_heard	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
+clip_sound	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
+ClipState	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
+clip_owner	t_clip_dead_watch	reached through clip and clip stop: is the pid still a watch
+clip_remove	t_clip_dead_watch	reached through clip stop: what a dead watch left
+parse_cli	t_clip_cli	clip's words and --append
