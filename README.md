@@ -61,8 +61,9 @@ text** ("Text from screenshots", below).
    text takes that text's place -- the old one stays in the page, marked to be
    read as nothing (an empty `/ActualText`); Preview may still find it --, else
    the lines the page lacks are added. A code whose content no person reads -- a
-   stamp's, some parcel services' -- adds nothing. When macOS cannot read a
-   page, the run says so and the OCR's result stands.
+   stamp's, some parcel services' -- adds nothing. If macOS hits its time
+   limit, my-ocr retries the same pages once. If it still cannot read them,
+   the run says so and keeps the text it already has from DEVONthink.
 5. **It is marked**: my-ocr writes `FineReader (my-ocr: OCR by DEVONthink/ABBYY)`,
    or `... by DEVONthink/ABBYY and macOS)` when the second pass added text,
    or `(my-ocr: garbled pages read again by macOS)` when it had such pages,

@@ -1023,14 +1023,23 @@ def code_text(text: Optional[str], data: bytes) -> str:
 
 
 def read_pictures(pictures: Sequence[Path]) -> List[PageRead]:
-    """macOS's reading of each picture. Raises ValueError with the reason."""
+    """macOS's reading of each picture, with one retry on timeout. Raises ValueError with the reason."""
     import base64
     import json
-    try:
-        r = subprocess.run([EXT.osascript, "-l", "JavaScript", "-", *map(str, pictures)], input=_JS_READ,
-                           capture_output=True, text=True, errors="replace", timeout=60 + 30 * len(pictures))
-    except subprocess.TimeoutExpired as e:
-        raise ValueError(f"macOS did not finish reading in {e.timeout:.0f}s") from e
+    argv = [EXT.osascript, "-l", "JavaScript", "-", *map(str, pictures)]
+    count = len(pictures)
+    retried = False
+    while True:
+        try:
+            r = subprocess.run(argv, input=_JS_READ, capture_output=True, text=True,
+                               errors="replace", timeout=60 + 30 * count)
+            break
+        except subprocess.TimeoutExpired as e:
+            reason = f"macOS did not finish reading in {e.timeout:.0f}s"
+            if retried:
+                raise ValueError(reason) from e
+            OUT.msg(f"    > {reason} -- retrying {count} {'page' if count == 1 else 'pages'} once")
+            retried = True
     if r.returncode != 0:
         raise ValueError((r.stderr.strip() or "osascript gave no reason").splitlines()[-1] + f" [rc {r.returncode}]")
     out: List[PageRead] = []
@@ -1045,8 +1054,8 @@ def read_pictures(pictures: Sequence[Path]) -> List[PageRead]:
             out.append(PageRead(lines, tuple(codes.values())))
     except (KeyError, TypeError, IndexError) as e:
         raise ValueError(f"macOS's answer is not understood ({type(e).__name__})") from e
-    if len(out) != len(pictures):
-        raise ValueError(f"macOS answered for {len(out)} page(s), not {len(pictures)}")
+    if len(out) != count:
+        raise ValueError(f"macOS answered for {len(out)} page(s), not {count}")
     return out
 
 
@@ -2596,6 +2605,7 @@ second run waits for its turn. DEVONthink gets OCR_TIMEOUT seconds per
 document; then my-ocr quits it and tries once more, alerting (notification,
 mail, a marker on the Desktop). A second time stops the run: that document
 counts as FAILED, the documents after it are not touched, the exit code is 1.
+If the macOS reader hits its time limit, my-ocr tries the same pages once more.
 
 COMMANDS
   status                  what my-ocr is doing and what it needs -- read-only;
@@ -3515,6 +3525,53 @@ def t_second_reader_fails(t: T) -> None:
     rc, out, errs = t.ocr(str(a), str(b))
     t.check(rc == 0 and t.producer(a) == PRODUCER_OCRED, f"a is OCRed: {out}{errs}")
     t.check("1 failed" in out and "no such luck" in out and t.producer(b) == "S", f"b is untouched, with the reason: {out}")
+
+
+def t_macos_reader_retries_timeout_once(t: T) -> None:
+    """The last page of a nine-page scan hit the 90 s limit, but read on a later try."""
+    import json
+    from unittest.mock import DEFAULT, patch
+
+    doc = t_mkpdf(t.dir / "scan.pdf", 9, "S", text="")
+    t.plan("ok " + str(t_mkpdf(t.dir / "res.pdf", 9, "", text="")))
+    reader = [EXT.osascript, "-l", "JavaScript", "-"]
+    pages = [f"page{n}.ppm" for n in range(1, 10)]
+    reads: List[Tuple[List[str], object]] = []
+
+    def time_out_page_nine(argv: List[str], **kwargs: object) -> object:
+        if argv[:4] == reader:
+            batch = [Path(p).name for p in argv[4:]]
+            reads.append((batch, kwargs.get("timeout")))
+            if batch == pages[-1:]:
+                if len(reads) == 2:
+                    raise subprocess.TimeoutExpired(argv, 90)
+                (t.dir / "reader.plan").write_text(json.dumps([
+                    {"lines": [["Final page", *_FLAT]], "codes": []},
+                ]), encoding="utf-8")
+        return DEFAULT
+
+    with patch.object(subprocess, "run", wraps=subprocess.run, side_effect=time_out_page_nine):
+        rc, out, errs = t.ocr(str(doc))
+    t.check(reads == [(pages[:8], 300), (pages[-1:], 90), (pages[-1:], 90)], f"retried only the timed-out page: {reads}")
+    t.check(out.count("macOS did not finish reading in 90s -- retrying 1 page once") == 1, f"one notice: {out}")
+    t.check(rc == 0 and "1 OCRed" in out and "FAILED" not in out, f"counts as OCRed: rc {rc}\n{out}{errs}")
+    text = page_texts(required_tools(), doc)
+    t.check(len(text) == 9 and "Final page" in " ".join(text[-1].split()) and t.producer(doc) == PRODUCER_BOTH,
+            f"all nine pages, with macOS's text on the last: {text!r}")
+
+
+def t_macos_reader_gives_up_after_two_timeouts(t: T) -> None:
+    from unittest.mock import patch
+
+    timeout = subprocess.TimeoutExpired(EXT.osascript, 90)
+    with patch.object(subprocess, "run", side_effect=timeout) as run, contextlib.redirect_stdout(io.StringIO()):
+        try:
+            read_pictures([t.dir / "page9.ppm"])
+        except ValueError as e:
+            t.check(str(e) == "macOS did not finish reading in 90s", f"reported the timeout: {e}")
+        else:
+            t.check(False, "a second timeout must fail")
+        t.check(run.call_count == 2, f"one retry: {run.call_count} attempts")
 
 
 def t_words_change_nothing_seen(t: T) -> None:
@@ -4475,6 +4532,7 @@ TESTS: Final[List[Callable[[T], None]]] = [
     t_verify_result, t_tag_in_place, t_qpdf_warnings_tagged, t_ocr_replaces_in_place, t_preserves_metadata, t_image_becomes_pdf, t_refused_rolls_back,
     t_no_text_keeps_original, t_second_reader_adds_what_was_missed, t_second_reader_only_for_thin_pages,
     t_a_picture_keeps_its_pages, t_markings_stay, t_protected_is_read, t_marked_without_text_is_read_again, t_garbled, t_garbled_is_read_again, t_garbled_keeps_the_numbers, t_garbled_keeps_the_better, t_garbled_after_the_ocr, t_second_reader_fails, t_words_change_nothing_seen, t_text_layer_reads_back, t_what_a_code_says, t_macos_really_reads,
+    t_macos_reader_retries_timeout_once, t_macos_reader_gives_up_after_two_timeouts,
     t_engine_error_is_one_document, t_engine_unreachable_stops_untouched,
     t_no_addon_refuses_untouched,
     t_timeout_retry_resolves, t_timeout_twice_stops, t_original_never_absent, t_keep_originals, t_skips, t_stdin_only_when_no_names,

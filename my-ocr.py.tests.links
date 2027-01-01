@@ -7,6 +7,7 @@ launcher	t_version_counts_from_the_release	starts a copy of my-ocr.py as a progr
 _on_term	t_ctrl_c	SIGTERM handler installed at module level: reached only by a real SIGTERM
 main	t_bug_trace	main's exit: a bug, 70 and a trace file
 main	t_ctrl_c	main's exit: SIGINT 130 and SIGTERM 143
+read_pictures	t_macos_reader_retries_timeout_once	the OCR of a nine-page scan reaches macOS through the second reader
 launcher	t_clip_watches	starts my-ocr.py as a program: clip start runs clip watch in the background
 cmd_clip	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
 clip_start	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
