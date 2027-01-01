@@ -177,7 +177,7 @@ my-ocr clip                 is it watching the clipboard, its counts, and how it
 my-ocr clip start [--append]  each new screenshot in the clipboard becomes its text (--append: one long text)
 my-ocr clip stop            stop watching; the text stays in the clipboard
 my-ocr --version            the version, +N commits of my-ocr past its release commit, a build id
-my-ocr --run-tests [FILTER] the built-in tests (TAP); DEVONthink is a stub, nothing is OCRed
+my-ocr --run-tests [FILTER] the built-in tests (TAP); DEVONthink is a stub
                             (--list and --titles FILE for my-rollout's commit gate)
 my-ocr --test-mail          one alert (notification + mail) the way a STUCK alert goes
 ```
@@ -282,6 +282,13 @@ pick-up.
 `my-ocr clip` needs macOS and `python3` alone.
 
 ## Learned
+
+### 2027-01-01 13:39  #FROM:`osascript -l JavaScript` (macOS 27.0)
+
+In a background login session, AppKit returned `nil` for both a named and a
+unique pasteboard. A standalone `NSPasteboardItem` could store text and PNG data.
+The clipboard test uses that item and a temporary file for clipboard changes
+while running the watch and Vision OCR on generated PNGs.
 
 ### 2026-12-31 18:00  #FROM:`osascript -l JavaScript` (macOS 26.7.1)
 

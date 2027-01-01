@@ -95,7 +95,6 @@ class Outside:
     # no longer answers at all.
     osa_grace: int = 30
     trash_dir: Path = Path.home() / ".Trash"
-    clipboard: str = ""                   # the pasteboard `clip` watches, by name; "" = the clipboard
     player: str = "/usr/bin/afplay"
     # the site's values for every tool (read_site); none = the neutral ones
     site_conf: Path = Path("/LINKS/default/site.conf")
@@ -1982,11 +1981,10 @@ def cmd_ocr(s: Settings, c: Cli) -> int:
 # An entry that holds text or a file as well is passed over by its TYPES: its
 # content is never asked for. No language correction: it turned "foundation"
 # into "fondation", and a text that is no words has nothing to correct.
-_JS_CLIP: Final = r'''// my-ocr:clip
+_JS_CLIP_WATCH: Final = r'''// my-ocr:clip
 ObjC.import('AppKit'); ObjC.import('Vision'); ObjC.import('Foundation')
 ObjC.bindFunction('getppid', ['int', []])
-function run(argv) {
-  const board = argv[0] ? $.NSPasteboard.pasteboardWithName(argv[0]) : $.NSPasteboard.generalPasteboard
+function watchPasteboard(board) {
   const out = $.NSFileHandle.fileHandleWithStandardOutput, inp = $.NSFileHandle.fileHandleWithStandardInput
   const parent = $.getppid()
   const say = o => out.writeData($(JSON.stringify(o) + '\n').dataUsingEncoding(4))
@@ -2040,6 +2038,10 @@ function run(argv) {
     say({written: mine})
   }
 }
+'''
+
+_JS_CLIP: Final = _JS_CLIP_WATCH + r'''
+function run() { watchPasteboard($.NSPasteboard.generalPasteboard) }
 '''
 
 CLIP_READY: Final = "clip: ready"       # what the watch prints once it watches; `clip start` waits for it
@@ -2286,7 +2288,7 @@ def clip_watch(s: Settings, append: bool) -> int:
         deadline: Optional[float] = None
         while True:
             if helper is None:
-                helper = subprocess.Popen([EXT.osascript, "-l", "JavaScript", "-e", _JS_CLIP, EXT.clipboard],
+                helper = subprocess.Popen([EXT.osascript, "-l", "JavaScript", "-e", _JS_CLIP],
                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                 pending.clear()
             try:
@@ -4176,74 +4178,113 @@ def t_clip_dead_watch(t: T) -> None:
     t.check(rc == 0 and not folder.exists(), f"one killed before it could is cleared: {out}")
 
 
-# puts one entry on the pasteboard NAME -- text, picture or both -- and says what text it holds
-_T_CLIP_PUT: Final = r'''
-ObjC.import('AppKit')
-function run([name, text, picture]) {
-  const b = $.NSPasteboard.pasteboardWithName(name)
-  if (text || picture) b.clearContents
-  if (picture) b.setDataForType($.NSData.dataWithContentsOfFile(picture), 'public.png')
-  if (text) b.setStringForType($(text), 'public.utf8-plain-text')
-  return 'holds ' + ObjC.unwrap(b.stringForType('public.utf8-plain-text'))
+# A local AppKit item supplies the real types and data. A file carries changes
+# between the test and osascript even when the background session has no pasteboard.
+_T_CLIP_BOARD: Final = r'''
+function run([path]) {
+  const textType = 'public.utf8-plain-text'
+  let revision = -1, item
+  watchPasteboard({
+    get changeCount() {
+      const current = JSON.parse(ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(path, 4, null)))
+      if (current.revision !== revision) {
+        revision = current.revision
+        item = $.NSPasteboardItem.alloc.init
+        if (current.picture && !item.setDataForType($.NSData.dataWithContentsOfFile(current.picture), 'public.png'))
+          throw Error('cannot load the test PNG')
+        if (current.text && !item.setStringForType($(current.text), textType))
+          throw Error('cannot load the test text')
+      }
+      return revision
+    },
+    get types() { return item.types },
+    dataForType(type) { return item.dataForType(type) },
+    get clearContents() { item = $.NSPasteboardItem.alloc.init },
+    setStringForType(text, type) {
+      if (!item.setStringForType(text, type) || Number(item.types.count) !== 1)
+        throw Error('the replacement must contain only text')
+      const next = {revision: revision + 1, text: ObjC.unwrap(item.stringForType(textType))}
+      if (!$(JSON.stringify(next)).writeToFileAtomicallyEncodingError(path, true, 4, null))
+        throw Error('cannot write the test pasteboard')
+    }
+  })
 }
 '''
 
 
 def t_clip_macos_really(t: T) -> None:
-    """The helper with macOS itself, on a pasteboard of the test's own: the
-    stub cannot tell whether the script it stands for is right."""
+    """Run the watch with AppKit data and Vision in a background session."""
     import json
     import select
     if sys.platform != "darwin":
         return
-    board = f"my-ocr-test.{os.getpid()}"
+    board = t.dir / "clipboard.json"
+    pending = t.dir / "clipboard.new"
     for name, text in (("one", "Speaker 630197"), ("two", "Garden 48125")):
         t_mkpdf(t.dir / f"{name}.pdf", 1, "S", text=text)
         _run(["pdftoppm", "-singlefile", "-png", "-r", "150", str(t.dir / f"{name}.pdf"), str(t.dir / name)])
-    started: List[subprocess.Popen[str]] = []
+    revision = 0
 
-    def osa(script: str, *args: str) -> subprocess.Popen[str]:
-        p = subprocess.Popen(["/usr/bin/osascript", "-l", "JavaScript", "-e", script, *args], text=True, encoding="utf-8",
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        started.append(p)
-        return p
+    def put(*, text: str = "", picture: str = "") -> None:
+        nonlocal revision
+        revision += 2                         # the helper uses the next revision if it writes
+        pending.write_text(json.dumps({"revision": revision, "text": text,
+                                       "picture": str(t.dir / f"{picture}.png") if picture else ""}), encoding="utf-8")
+        pending.replace(board)
 
-    def heard(p: subprocess.Popen[str], wait: float = 30) -> str:
-        assert p.stdout is not None, "stdout is a pipe"
-        return p.stdout.readline().strip() if select.select([p.stdout], [], [], wait)[0] else "(nothing)"
+    put(picture="two")
+    with (t.dir / "clip.stderr").open("w+", encoding="utf-8") as errors:
+        helper = subprocess.Popen(["/usr/bin/osascript", "-l", "JavaScript", "-e", _JS_CLIP_WATCH + _T_CLIP_BOARD, str(board)],
+                                  text=True, encoding="utf-8", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
+        assert helper.stdin is not None and helper.stdout is not None, "the helper speaks in pipes"
+        reader, writer = helper.stdout, helper.stdin
 
-    def put(text: str = "", name: str = "") -> str:
-        said = heard(osa(_T_CLIP_PUT, board, text, str(t.dir / f"{name}.png") if name else ""))
-        time.sleep(0.5)                       # longer than the helper's look at the clipboard
-        return said
+        def heard(wait: float = 30) -> str:
+            if not select.select([reader], [], [], wait)[0]:
+                return "(nothing)"
+            line = reader.readline()
+            if not line:
+                raise RuntimeError("osascript closed its output")
+            return line.strip()
 
-    def reply(text: Optional[str]) -> None:
-        assert helper.stdin is not None, "stdin is a pipe"
-        helper.stdin.write(json.dumps({"text": text}) + "\n")
-        helper.stdin.flush()
+        def reply(text: str) -> None:
+            writer.write(json.dumps({"text": text}) + "\n")
+            writer.flush()
 
-    try:
-        put("before the start", "two")
-        helper = osa(_JS_CLIP, board)
-        t.check(heard(helper) == '{"ready":true}', "the helper says when it watches")
-        put("a text")
-        put("a text with a picture", "two")
-        t.check(heard(helper, 0.5) == "(nothing)", "what holds text is passed over, a picture in it or not")
-        put("", "one")
-        said = heard(helper)
-        t.check("Speaker 630197" in said and "Garden" not in said, f"a picture alone is read: {said}")
-        reply("Gärtner \u201e1\u201c")
-        t.check(heard(helper) == '{"written":true}' and put() == "holds Gärtner \u201e1\u201c", "its text takes its place")
-        t.check(heard(helper, 0.8) == "(nothing)", "its own text is not looked at")
-        put("", "two")
-        said = heard(helper)
-        t.check("Garden 48125" in said, f"the next picture is read: {said}")
-        put("newer")
-        reply("too late")
-        t.check(heard(helper) == '{"written":false}' and put() == "holds newer", "a newer entry is never written over")
-    finally:
-        for p in started:
-            p.kill()                          # never waited for: see _JS_CLIP
+        try:
+            said = heard()
+            t.check(said == '{"ready":true}', f"the helper says when it watches: {said}")
+            t.check(heard(0.6) == "(nothing)", "a picture already there at startup is passed over")
+            put(text="a text")
+            t.check(heard(0.6) == "(nothing)", "a text alone is passed over")
+            put(text="a text with a picture", picture="two")
+            t.check(heard(0.6) == "(nothing)", "a picture with text is passed over")
+            put(picture="one")
+            said = heard()
+            t.check("Speaker 630197" in said and "Garden" not in said, f"a picture alone is read: {said}")
+            replacement = "Gärtner \u201e1\u201c"
+            reply(replacement)
+            said = heard()
+            t.check(said == '{"written":true}' and json.loads(board.read_text(encoding="utf-8")) ==
+                    {"revision": revision + 1, "text": replacement}, f"its text takes its place: {said}")
+            t.check(heard(0.6) == "(nothing)", "its own text is not looked at")
+            put(picture="two")
+            said = heard()
+            t.check("Garden 48125" in said, f"the next picture is read: {said}")
+            put(text="newer")
+            newer = board.read_bytes()
+            reply("too late")
+            said = heard()
+            t.check(said == '{"written":false}' and board.read_bytes() == newer, f"a newer entry is never written over: {said}")
+        finally:
+            helper.kill()
+            reader.close()
+            with contextlib.suppress(BrokenPipeError):
+                writer.close()
+            helper.wait(timeout=5)
+            errors.seek(0)
+            detail = errors.read().strip()
+            t.check(not detail, f"osascript: {detail}")
 
 
 def t_status(t: T) -> None:
@@ -4668,7 +4709,7 @@ def use_test_seams(folder: str) -> None:
     d = Path(folder)
     EXT.dt_app, EXT.osascript, EXT.trash_dir, EXT.osa_grace = d / "app", str(d / "osascript"), d / "Trash", 1
     EXT.dt_ocr_helper = d / "helper"
-    EXT.player, EXT.clipboard = str(d / "afplay"), "my-ocr-test"     # never the user's clipboard
+    EXT.player = str(d / "afplay")
     EXT.site_conf = d / "site.conf"     # absent unless a test writes it
 
 
