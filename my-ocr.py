@@ -3251,16 +3251,22 @@ def t_image_becomes_pdf(t: T) -> None:
 
 def t_refused_rolls_back(t: T) -> None:
     """A result that LOST a page: the original stays the document, untouched."""
-    doc = t_mkpdf(t.dir / "scan.pdf", 3, "SomeScanner")
-    before = doc.read_bytes()
-    t.plan("ok " + str(t_mkpdf(t.dir / "res.pdf", 2, "")))
-    rc, out, errs = t.ocr("--move-failed-to", str(t.dir / "failed"), str(doc))
-    q = t.dir / "failed" / "scan.pdf"
-    t.check(rc == 0, f"a refusal is an outcome, not an error: rc {rc} {errs}")
-    t.check(not doc.exists() and q.is_file() and q.read_bytes() == before, "the original is quarantined, unchanged")
-    t.check("REFUSED" in out and "LOST pages" in out, f"said, with the reason: {out}")
-    t.check(any("OCR REFUSED" in c for c in t.calls("notify")), f"the user is told: {t.calls('notify')}")
-    t.check(t.trashed() == ["scan.my-ocr-result.pdf"], f"the bad result went to the Trash, named: {t.trashed()}")
+    result = t_mkpdf(t.dir / "res.pdf", 2, "")
+    failed = t.dir / "failed"
+    for name, move in (("scan.pdf", False), ("quarantined.pdf", True)):
+        doc = t_mkpdf(t.dir / name, 3, "SomeScanner")
+        before = doc.read_bytes()
+        t.plan("ok " + str(result))
+        args = ["--move-failed-to", str(failed)] if move else []
+        rc, out, errs = t.ocr(*args, str(doc))
+        kept = failed / name if move else doc
+        t.check(rc == 0 and "REFUSED" in out and "LOST pages" in out, f"{name}: refused with the reason: rc {rc} {out}{errs}")
+        t.check(kept.is_file() and kept.read_bytes() == before and doc.exists() == (not move),
+                f"{name}: the original should be unchanged at {kept}")
+    notices = t.calls("notify")
+    t.check(sum("OCR REFUSED" in c for c in notices) == 2, f"the user is told about both refusals: {notices}")
+    t.check(t.trashed() == ["quarantined.my-ocr-result.pdf", "scan.my-ocr-result.pdf"],
+            f"both bad results went to the Trash, named: {t.trashed()}")
 
 
 def t_no_text_keeps_original(t: T) -> None:
@@ -3294,7 +3300,8 @@ def t_second_reader_adds_what_was_missed(t: T) -> None:
     t.check("macOS read 1 line and 1 code the OCR had missed, on page 2" in out, f"said: {out}")
     t.check(text[0].strip() == "" and "Portable Speaker" in text[1] and "https://example.org/setup" in text[1],
             f"on its own page: {text}")
-    t.check(t.producer(doc) == PRODUCER_BOTH and t.pages(doc) == 2, f"marked: {t.producer(doc)!r}")
+    producer = t.producer(doc)
+    t.check(producer == PRODUCER_BOTH and "macOS" in producer and t.pages(doc) == 2, f"marked: {producer!r}")
     t.check(t.trashed() == ["box.pdf"] and (t.dir / "Trash" / "box.pdf").read_bytes() == before, f"Trash: {t.trashed()}")
 
 
@@ -4522,10 +4529,16 @@ SUITE_TESTS: Final = (
 )
 
 
+# my-docs names the two promises it relies on by their exact test titles.
+TEST_TITLES: Final[Dict[Callable[[T], None], str]] = {
+    t_refused_rolls_back: "my-ocr: a result that fails its check leaves the original as it was",
+    t_second_reader_adds_what_was_missed: "my-ocr: the PDF's Producer names macOS when macOS read any of its text",
+}
+
+
 def test_title(test: Callable[[T], None]) -> str:
-    """TEST's title in the run list and on its TAP line: its function's name -- after "the suite: " for one of
-    SUITE_TESTS -- so a FILTER naming the function still finds it."""
-    return ("the suite: " if test in SUITE_TESTS else "") + test.__name__
+    """The title for the run list and TAP, defaulting to the function name with a prefix for static tests."""
+    return TEST_TITLES.get(test, ("the suite: " if test in SUITE_TESTS else "") + test.__name__)
 
 
 TESTS: Final[List[Callable[[T], None]]] = [
