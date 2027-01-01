@@ -208,6 +208,9 @@ OCR_TIMEOUT="600"
 ## seconds a run waits for its turn while another one is OCRing
 MUTEX_TIMEOUT="1800"
 
+## seconds without a screenshot before a clipboard watch ends
+CLIP_IDLE_TIMEOUT="300"
+
 ## my-ocr's own state: the mutex and each run's work folder (copies only --
 ## never an original). $DATA_BASE_DIR and $LOG_BASE_DIR are the site's
 ## (my-ocr --help), /var/db and /var/log without it.
@@ -240,6 +243,7 @@ class Settings:
     reveal: Reveal
     ocr_timeout: int
     mutex_timeout: int
+    clip_idle_timeout: int
     state_dir: Path
     logfile: Path
     log: bool
@@ -248,7 +252,7 @@ class Settings:
     keep_originals: bool = False            # --keep-originals: this run's, no key
 
     def __post_init__(self) -> None:
-        assert self.ocr_timeout > 0 and self.mutex_timeout >= 0, "checked where the config is read"
+        assert self.ocr_timeout > 0 and self.mutex_timeout >= 0 and self.clip_idle_timeout > 0, "checked where the config is read"
 
 
 @dataclass(frozen=True)
@@ -416,6 +420,7 @@ def load_settings(override: Optional[str]) -> Settings:
         reveal="always" if reveal == "always" else "never" if reveal == "never" else "auto",
         ocr_timeout=_seconds(names["OCR_TIMEOUT"], "OCR_TIMEOUT", where, 1),
         mutex_timeout=_seconds(names["MUTEX_TIMEOUT"], "MUTEX_TIMEOUT", where, 0),
+        clip_idle_timeout=_seconds(names["CLIP_IDLE_TIMEOUT"], "CLIP_IDLE_TIMEOUT", where, 1),
         state_dir=Path(names["STATE_DIR"]),
         logfile=Path(names["LOGFILE"]),
         log=log == "1",
@@ -2047,6 +2052,7 @@ CLIP_SAME: Final = 0.9                  # .. and one line of a link is read this
 CLIP_ABOUT: Final = f"""
 Turns screenshots into text: for a text you can see but not select.
 Take one into the clipboard (Ctrl-Cmd-Shift-4), hear the sound, paste.
+The watch ends after CLIP_IDLE_TIMEOUT seconds without a screenshot.
 
   {SCRIPT_NAME} clip start            each screenshot is replaced by its text
   {SCRIPT_NAME} clip start --append   a long text: scroll, one screenshot after
@@ -2230,13 +2236,25 @@ def clip_take(s: Settings) -> Path:
         err("00027", f"cannot make the watch's folder {folder}: {e.strerror}")
 
 
-def clip_heard(helper: subprocess.Popen[str]) -> Optional[Dict[str, Any]]:
-    """The helper's next message, waited for; None when it is gone."""
+def clip_heard(helper: subprocess.Popen[bytes], pending: bytearray, deadline: Optional[float]) -> Optional[Dict[str, Any]]:
+    """Read the helper's next message, keeping any more it wrote for the next call."""
     import json
+    import select
+
     assert helper.stdout is not None, "stdout is a pipe"
-    line = helper.stdout.readline()
-    if not line:
-        return None
+    # Read the pipe directly so select cannot miss a line buffered by readline.
+    while True:
+        line, newline, rest = pending.partition(b"\n")
+        if newline:
+            pending[:] = rest
+            break
+        wait = None if deadline is None else max(0.0, deadline - time.monotonic())
+        if not select.select([helper.stdout], [], [], wait)[0]:
+            raise TimeoutError
+        chunk = os.read(helper.stdout.fileno(), 65536)
+        if not chunk:
+            return None
+        pending.extend(chunk)
     try:
         told: object = json.loads(line)
     except ValueError:
@@ -2253,23 +2271,30 @@ def clip_sound(name: str) -> None:
 
 def clip_watch(s: Settings, append: bool) -> int:
     """The watch itself, which `clip start` puts in the background: the text is
-    in its memory and in the clipboard, nowhere else. It ends on SIGTERM
-    (`clip stop`), or when its helper dies twice with nothing read in between."""
+    in its memory and in the clipboard, nowhere else. It ends on idle timeout,
+    SIGTERM (`clip stop`), or two helper deaths with nothing read in between."""
     import json
     phase("watching the clipboard")
     folder = clip_take(s)
-    helper: Optional[subprocess.Popen[str]] = None
+    helper: Optional[subprocess.Popen[bytes]] = None
     try:
         state = ClipState(append, f"{datetime.datetime.now():%Y-%m-%d_%H:%M}")
         write_owner(folder, state.written())
         have: Tuple[ClipLine, ...] = ()
         spare, announced, sound = 1, False, ""
+        pending = bytearray()
+        deadline: Optional[float] = None
         while True:
             if helper is None:
                 helper = subprocess.Popen([EXT.osascript, "-l", "JavaScript", "-e", _JS_CLIP, EXT.clipboard],
-                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                          text=True, encoding="utf-8")
-            told = clip_heard(helper)
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                pending.clear()
+            try:
+                told = clip_heard(helper, pending, deadline)
+            except TimeoutError:
+                OUT.record(f"clip: stopped after {s.clip_idle_timeout}s without a screenshot")
+                clip_sound("Submarine")
+                return 0
             if told is None:
                 helper.kill()
                 helper = None
@@ -2280,6 +2305,7 @@ def clip_watch(s: Settings, append: bool) -> int:
                 continue
             if "ready" in told:
                 if not announced:
+                    deadline = time.monotonic() + s.clip_idle_timeout
                     print(CLIP_READY, flush=True)
                     # from here on nobody listens: a closed terminal must not end the watch
                     null = os.open(os.devnull, os.O_WRONLY)
@@ -2289,9 +2315,10 @@ def clip_watch(s: Settings, append: bool) -> int:
                     announced = True
                 continue
             if "written" in told:
-                if told["written"]:            # else something newer is there, and is looked at next
+                if told["written"] and sound:  # else something newer is there, and is looked at next
                     clip_sound(sound)
                 continue
+            deadline = time.monotonic() + s.clip_idle_timeout
             spare = 1
             if "failed" in told:
                 OUT.record(f"clip: macOS could not read a screenshot: {told['failed']}")
@@ -2308,14 +2335,17 @@ def clip_watch(s: Settings, append: bool) -> int:
                     state, shots=n, lines=len(have), chars=len(text),
                     unlinked=",".join(filter(None, (state.unlinked, str(n) if lost else ""))),
                     doubtful=",".join(filter(None, (state.doubtful, str(n) if joined.doubtful else ""))))
-                sound = "Basso" if lost or joined.doubtful else "Tink"
+                sound = "Sosumi" if lost else "Basso" if joined.doubtful else "Tink"
+                if lost:                        # already joined in memory, even if a newer clipboard entry wins
+                    clip_sound(sound)
+                    sound = ""
             else:
                 state = dataclasses.replace(state, unread=state.unread + 1)
                 clip_sound("Basso")
             write_owner(folder, state.written())
             assert helper.stdin is not None, "stdin is a pipe"
             with contextlib.suppress(OSError):     # it is gone: the next look says so
-                helper.stdin.write(json.dumps({"text": text}) + "\n")
+                helper.stdin.write((json.dumps({"text": text}) + "\n").encode("utf-8"))
                 helper.stdin.flush()
     except _Terminated:                            # `clip stop`: how a watch ends
         return 0
@@ -2356,7 +2386,8 @@ def clip_start(s: Settings, c: Cli) -> int:
         said = heard.decode("utf-8", "replace").strip().splitlines()
         err("00030", f"the watch did not start: {said[-1] if said else f'no word from it in {CLIP_START_WAIT}s'}")
     OUT.msg(f" >>> watching the clipboard, {clip_mode(c.append)}   [pid {p.pid}]")
-    OUT.msg(f"    > take screenshots with Ctrl-Cmd-Shift-4; '{SCRIPT_NAME} clip stop' ends it")
+    OUT.msg(f"    > take screenshots with Ctrl-Cmd-Shift-4. Stops after {s.clip_idle_timeout}s without a screenshot "
+            f"or with '{SCRIPT_NAME} clip stop'.")
     return 0
 
 
@@ -3981,12 +4012,22 @@ def t_clip_cli(t: T) -> None:
     t.check(rc == 0 and out == " >>> not watching -- nothing to stop\n", f"stop without a watch: {out!r}")
 
 
-def _clip_wait(until: Callable[[], bool]) -> bool:
-    for _ in range(400):
+def _clip_wait(until: Callable[[], bool], seconds: int = 20) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
         if until():
             return True
         time.sleep(0.05)
     return False
+
+
+def _clip_end_test_watch(t: T) -> None:
+    """End a test watch through its own stub, including after a failed assertion."""
+    folder = t.dir / "state" / "clip"
+    if folder.is_dir():
+        with (t.dir / "clip.shots").open("a", encoding="utf-8") as fh:
+            fh.write('"die"\n"die"\n')
+        t.check(_clip_wait(lambda: not folder.exists(), 5), "the test watch stopped when its stub ended")
 
 
 def t_clip_watches(t: T) -> None:
@@ -4031,7 +4072,7 @@ def t_clip_watches(t: T) -> None:
         t.check("LINK      NOT FOUND for screenshot 5 " in out, f"a missing link is said: {out}")
         t.check(_clip_wait(lambda: len(t.calls("sound")) >= 6), f"a sound for each: {t.calls('sound')}")
         # nobody waits for a sound, so they may be recorded in another order
-        t.check(sorted(x.rsplit("/", 1)[-1] for x in t.calls("sound")) == ["Basso.aiff"] * 2 + ["Tink.aiff"] * 4,
+        t.check(sorted(x.rsplit("/", 1)[-1] for x in t.calls("sound")) == ["Basso.aiff", "Sosumi.aiff"] + ["Tink.aiff"] * 4,
                 f"another sound for the one without text and the one without a link: {t.calls('sound')}")
         kept = [p for p in (t.dir / "state").rglob("*") if p.is_file()] + [t.dir / "log"]
         t.check(len(kept) == 2 and not any(w in p.read_text(encoding="utf-8") for p in kept for w in ("intention", "president")),
@@ -4052,6 +4093,69 @@ def t_clip_watches(t: T) -> None:
         t.check(_clip_wait(lambda: t.calls("sound")[-1].endswith("Basso.aiff")) and pid is not None, "and is heard")
     finally:
         t.ocr("clip", "stop")
+        del os.environ["MY_OCR_T_SEAMS"]
+
+
+def t_clip_warns_on_an_unrelated_screenshot(t: T) -> None:
+    """Two overlapping screenshots, then a mail screenshot overtaken by a newer clipboard entry."""
+    import json
+
+    shots, replies = t.dir / "clip.shots", t.dir / "clip.written"
+    first, shared, last = "One line of the long text", "The line shared by both shots", "The end of the long text"
+    mail = "Inbox From Subject"
+    plan = [{"lines": [[line, .1, .7 - n * .2, .8, .1] for n, line in enumerate(lines)]} for lines in
+            ((first, shared), (shared, last), (mail,))]
+    shots.write_text("".join(json.dumps(shot) + "\n" for shot in plan), encoding="utf-8")
+    # The third write loses to a newer entry on this test's clipboard.
+    ack = '''print('{"written":true}', flush=True)'''
+    assert _T_ENGINE.count(ack) == 1, "the stub's write acknowledgement can be changed"
+    Path(EXT.osascript).write_text(_T_ENGINE.replace(ack, 'print(json.dumps({"written": n < 2}), flush=True)'), encoding="utf-8")
+    os.environ["MY_OCR_T_SEAMS"] = str(t.dir)
+    try:
+        rc, out, errs = t.ocr("clip", "start", "--append")
+        t.check(rc == 0, f"the append watch starts: {out}{errs}")
+        t.check(_clip_wait(lambda: replies.is_file() and len(replies.read_text(encoding="utf-8").splitlines()) == 3, 5),
+                "all three screenshots are processed")
+        t.check(_clip_wait(lambda: len(t.calls("sound")) == 3, 5), f"three sounds: {t.calls('sound')}")
+        texts = [json.loads(line)["text"] for line in replies.read_text(encoding="utf-8").splitlines()] if replies.exists() else []
+        joined = f"{first} {shared} {last}"
+        t.check(texts == [f"{first} {shared}", joined, f"{joined} {mail}"], f"what was put back: {texts}")
+        sounds = sorted(Path(sound).name for sound in t.calls("sound"))
+        t.check(sounds == ["Sosumi.aiff", "Tink.aiff", "Tink.aiff"], f"the mail gets its own warning sound: {sounds}")
+        _, owner = owner_of(t.dir / "state" / "clip")
+        t.check(ClipState.parsed(owner).unlinked == "3", f"the mail is named as the unlinked screenshot: {owner}")
+    finally:
+        _clip_end_test_watch(t)
+        del os.environ["MY_OCR_T_SEAMS"]
+
+
+def t_clip_watch_ends_after_idle_timeout(t: T) -> None:
+    """An unused watch expires, and even an unreadable screenshot restarts its timer."""
+    os.environ["MY_OCR_T_SEAMS"] = str(t.dir)
+    folder = t.dir / "state" / "clip"
+    try:
+        conf = t.config('CLIP_IDLE_TIMEOUT="1"\n')
+        rc, out, errs = t.run(["--config", str(conf), "--log", "clip", "start"])
+        t.check(rc == 0 and "after 1s without a screenshot" in out, f"the configured timeout is said: {out}{errs}")
+        t.check(_clip_wait(lambda: not folder.exists(), 3), "an unused watch stops by itself")
+        t.check(_clip_wait(lambda: any(p.endswith("Submarine.aiff") for p in t.calls("sound")), 2),
+                f"expiration has its own sound: {t.calls('sound')}")
+        _clip_end_test_watch(t)
+
+        conf = t.config('CLIP_IDLE_TIMEOUT="4"\n')
+        rc, out, errs = t.run(["--config", str(conf), "--log", "clip", "start"])
+        t.check(rc == 0, f"a fresh watch starts: {out}{errs}")
+        time.sleep(2)
+        with (t.dir / "clip.shots").open("a", encoding="utf-8") as fh:
+            fh.write('{"lines":[]}\n')
+        t.check(_clip_wait(lambda: (t.dir / "clip.written").exists(), 2), "the screenshot without text was seen")
+        time.sleep(2.5)
+        t.check(folder.is_dir(), "the screenshot extended the watch beyond four seconds from its start")
+        t.check(_clip_wait(lambda: not folder.exists(), 4), "the watch expires after the last screenshot")
+        log = (t.dir / "log").read_text(encoding="utf-8")
+        t.check("stopped after 4s without a screenshot" in log, f"expiration says why: {log}")
+    finally:
+        _clip_end_test_watch(t)
         del os.environ["MY_OCR_T_SEAMS"]
 
 
@@ -4551,6 +4655,7 @@ TESTS: Final[List[Callable[[T], None]]] = [
     t_timeout_retry_resolves, t_timeout_twice_stops, t_original_never_absent, t_keep_originals, t_skips, t_stdin_only_when_no_names,
     t_clip_joins_the_real_screenshots, t_clip_lines_of_a_screenshot, t_clip_join_never_guesses, t_clip_cli,
     t_clip_watches, t_clip_dead_watch, t_clip_macos_really,
+    t_clip_warns_on_an_unrelated_screenshot, t_clip_watch_ends_after_idle_timeout,
     t_mutex, t_status, t_reset_two_phase, t_config_read_never_run, t_create_config,
     t_site_conf_gives_the_bases_and_the_search, t_output_layers, t_ctrl_c,
     t_bug_trace, t_test_mail, t_notify_cmd_is_the_configs, t_version, t_version_counts_from_the_release, t_help_claims, t_python39_grammar, t_applescript_words, t_waits_for_inbox, t_sweep_reads_children_once,

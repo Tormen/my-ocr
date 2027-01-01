@@ -129,7 +129,9 @@ misconfigured OCR -- cannot hide in the success total.
 For a text you can see but not select. `my-ocr clip start` watches the
 clipboard: take a screenshot into it (Ctrl-Cmd-Shift-4), hear a sound, paste
 the text. `my-ocr clip stop` ends it; `my-ocr clip` says whether it watches and
-how many characters it has.
+how many characters it has. The watch ends with the Submarine sound after
+five minutes without a screenshot. Set `CLIP_IDLE_TIMEOUT` to change the
+number of seconds. The clipboard keeps its last contents when the watch ends.
 
 A text longer than its box: `my-ocr clip start --append`, then scroll and take
 one screenshot after the other. **Let each one show the last whole line of the
@@ -144,12 +146,11 @@ one before.** my-ocr finds that line and adds only what follows it:
 ```
 
 A line cut by the edge of the box is taken from the screenshot that shows it
-whole. A screenshot of what the text holds already adds nothing. Two things are
-said by another sound, and in `my-ocr clip` with the screenshot's number: no
-line was found again (LINK NOT FOUND: all of it was added, and text may be
-missing before it), and the only line shared was read in two ways (LINK
-DOUBTFUL: one of the two is wrong). A picture without text stays in the
-clipboard, with the same sound.
+whole. A screenshot of what the text holds already adds nothing. If no line
+matches, my-ocr plays Sosumi, adds the whole screenshot's text, and shows
+`LINK NOT FOUND` with its number in `my-ocr clip`. Text may be missing before
+the new part. A shared line read in two ways is marked `LINK DOUBTFUL` and
+gets Basso. A picture without text stays in the clipboard and also gets Basso.
 
 Take the text alone into the picture: a title or a button in it is read as
 text, too. Lines are joined with one space.
@@ -215,6 +216,7 @@ There but unreadable is an error, never the fallback.
 | `REVEAL_IN_FINDER` | `auto` | `auto` (runs started from a terminal), `always`, `never` |
 | `OCR_TIMEOUT` | `600` | s DEVONthink gets for one document, before the one retry |
 | `MUTEX_TIMEOUT` | `1800` | s a run waits for its turn |
+| `CLIP_IDLE_TIMEOUT` | `300` | s without a screenshot before a clipboard watch ends |
 | `STATE_DIR` | `$DATA_BASE_DIR/$USER/my-ocr` | the mutex and each run's work folder |
 | `LOGFILE` / `LOG` | `$LOG_BASE_DIR/$USER/my-ocr.log` / `""` | the record of a run; `-l` keeps one for that run |
 | `STUCK_MARKER_DIR` | `$HOME/Desktop` | where the STUCK marker lands |

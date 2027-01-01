@@ -16,9 +16,12 @@ clip_status	t_clip_watches	reached through clip start / stop / clip, and in the 
 clip_counts	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
 clip_mode	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
 clip_watch	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
+clip_watch	t_clip_warns_on_an_unrelated_screenshot	clip start --append warns on a screenshot without a common line
+clip_watch	t_clip_watch_ends_after_idle_timeout	clip start ends the watch after its configured idle time
 clip_take	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
 clip_remove	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
 clip_heard	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
+clip_heard	t_clip_watch_ends_after_idle_timeout	the watch expires even if the reader's pipe stays open
 clip_sound	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
 ClipState	t_clip_watches	reached through clip start / stop / clip, and in the watch it starts
 clip_owner	t_clip_dead_watch	reached through clip and clip stop: is the pid still a watch
